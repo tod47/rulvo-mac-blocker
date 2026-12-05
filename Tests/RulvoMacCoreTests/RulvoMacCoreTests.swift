@@ -94,6 +94,30 @@ final class RulvoMacCoreTests: XCTestCase {
         )
         XCTAssertFalse(legacyScheduleWithBreak.isActive(at: now.addingTimeInterval(90)))
         XCTAssertTrue(legacyScheduleWithBreak.isConfigurationLocked(at: now.addingTimeInterval(90)))
+
+        // Theme colors & desktop alarm schedule round-trip
+        let theme = MacRestrictionExchange.ThemeColors(
+            primaryHex: "#1F6E43",
+            softAccentHex: "#DCEEE3",
+            darkPrimaryHex: "#9BE0B8",
+            darkSoftAccentHex: "#21382C",
+            darkSurfaceHex: "#17201B",
+            updatedAt: now
+        )
+        try exchange.publishThemeColors(theme)
+        XCTAssertEqual(exchange.themeColors(), theme)
+
+        let alarm = MacRestrictionExchange.AlarmEvent(
+            id: "alarm.1",
+            fireDate: now.addingTimeInterval(300),
+            kind: .rest,
+            title: "休息时间",
+            modeLine: "作息模式 ｜ 严格",
+            soundFileName: "hengshui-rest-start.caf",
+            isSilent: false
+        )
+        try exchange.publishAlarmSchedule(.init(alarms: [alarm], updatedAt: now))
+        XCTAssertEqual(exchange.alarmSchedule()?.alarms, [alarm])
     }
 
     func testWatchdogPlistGeneration() throws {

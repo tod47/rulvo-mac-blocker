@@ -28,7 +28,7 @@ private let darwinChangeCallback: CFNotificationCallback = { _, _, _, _, _ in
 @MainActor
 @Observable
 final class MacFocusModel {
-    static let companionVersion = "1.1.1"
+    static let companionVersion = "1.2.0"
 
     struct Configuration: Codable, Equatable {
         var scope: MacRestrictionScope = .allApplications
@@ -36,6 +36,7 @@ final class MacFocusModel {
         var allowed: [MacFocusTarget] = []
         var categories: Set<String> = []
         var enforcementMode: MacEnforcementMode = .terminate
+        var alarmPopupMode: MacAlarmPopupMode = .popupAndSound
         var blockSystemBypassTools: Bool = false
         var antiDeleteProtectionEnabled: Bool = true
         var websiteBlockingEnabled: Bool = false
@@ -51,6 +52,7 @@ final class MacFocusModel {
             allowed = try container.decodeIfPresent([MacFocusTarget].self, forKey: .allowed) ?? []
             categories = try container.decodeIfPresent(Set<String>.self, forKey: .categories) ?? []
             enforcementMode = try container.decodeIfPresent(MacEnforcementMode.self, forKey: .enforcementMode) ?? .terminate
+            alarmPopupMode = try container.decodeIfPresent(MacAlarmPopupMode.self, forKey: .alarmPopupMode) ?? .popupAndSound
             blockSystemBypassTools = try container.decodeIfPresent(Bool.self, forKey: .blockSystemBypassTools) ?? false
             antiDeleteProtectionEnabled = try container.decodeIfPresent(Bool.self, forKey: .antiDeleteProtectionEnabled) ?? true
             websiteBlockingEnabled = try container.decodeIfPresent(Bool.self, forKey: .websiteBlockingEnabled) ?? false
@@ -80,6 +82,9 @@ final class MacFocusModel {
     private(set) var sessionLockLabel: String?
     private(set) var activeWindow: MacRestrictionExchange.Window?
     private(set) var nextWindow: MacRestrictionExchange.Window?
+    private(set) var syncedThemeColors: MacRestrictionExchange.ThemeColors = .default
+    private(set) var hasSyncedThemeFromApp = false
+    private(set) var upcomingAlarms: [MacRestrictionExchange.AlarmEvent] = []
     private(set) var quickTestEndsAt: Date?
     private(set) var selectionMessage: String?
     private(set) var systemMessage: String?
@@ -134,6 +139,7 @@ final class MacFocusModel {
     private let workspace = NSWorkspace.shared
     private let exchange = MacRestrictionExchange.production()
     private let shieldOverlay = ShieldOverlayController()
+    private let alarmPopup = AlarmPopupController()
     private let instanceID = UUID()
     private var lastHeartbeat: Date?
     private var pendingTerminations: [pid_t: Date] = [:]
@@ -141,6 +147,9 @@ final class MacFocusModel {
     private var lastBrowserCheckAt: Date?
     private var isCheckingBrowsers = false
     private var categoryCache: [String: String] = [:]
+    private var firedAlarmIDs: Set<String> = []
+    private var lastObservedSyncedWindow: MacRestrictionExchange.Window?
+    private var hasInitializedBoundaryObserver = false
 
     @ObservationIgnored private var refreshTimer: Timer?
     @ObservationIgnored private var observers: [any NSObjectProtocol] = []
@@ -219,6 +228,67 @@ final class MacFocusModel {
     func setShowShieldOverlay(_ enabled: Bool) {
         configuration.showShieldOverlay = enabled
         saveConfiguration()
+    }
+
+    func setAlarmPopupMode(_ mode: MacAlarmPopupMode) {
+        configuration.alarmPopupMode = mode
+        if mode == .off {
+            alarmPopup.dismiss()
+        }
+        saveConfiguration()
+    }
+
+    func previewAlarmPopup(kind: MacRestrictionExchange.AlarmKind) {
+        let now = Date()
+        let event: MacRestrictionExchange.AlarmEvent
+        switch kind {
+        case .rest:
+            event = MacRestrictionExchange.AlarmEvent(
+                id: "preview.rest.\(UUID().uuidString)",
+                fireDate: now,
+                kind: .rest,
+                title: "休息时间",
+                modeLine: "作息模式 ｜ 严格",
+                soundFileName: "hengshui-rest-start.caf",
+                isSilent: false
+            )
+        case .study:
+            event = MacRestrictionExchange.AlarmEvent(
+                id: "preview.study.\(UUID().uuidString)",
+                fireDate: now,
+                kind: .study,
+                title: "自习开始",
+                modeLine: "自习模式 ｜ 严格",
+                soundFileName: "hengshui-study-start-zh.caf",
+                isSilent: false
+            )
+        case .exam:
+            event = MacRestrictionExchange.AlarmEvent(
+                id: "preview.exam.\(UUID().uuidString)",
+                fireDate: now,
+                kind: .exam,
+                title: "开始答题",
+                modeLine: "考试模式 ｜ 严格",
+                soundFileName: "hengshui-class-start.caf",
+                isSilent: false
+            )
+        case .classStart, .test:
+            event = MacRestrictionExchange.AlarmEvent(
+                id: "preview.class.\(UUID().uuidString)",
+                fireDate: now,
+                kind: .classStart,
+                title: "上课时间",
+                modeLine: "作息模式 ｜ 严格",
+                soundFileName: "hengshui-class-start.caf",
+                isSilent: false
+            )
+        }
+        let shouldPlaySound = configuration.alarmPopupMode != .popupOnly
+        alarmPopup.present(event: event, theme: syncedThemeColors, playSound: shouldPlaySound)
+    }
+
+    func dismissActiveAlarmPopup() {
+        alarmPopup.dismiss()
     }
 
     func toggleApplication(_ app: DiscoveredMacApp, allowed: Bool) {
@@ -564,6 +634,7 @@ final class MacFocusModel {
 
         let policy = configuration.policy
         publishHeartbeatIfNeeded(now: current, policy: policy)
+        syncThemeColorsFromExchange()
 
         let schedule = exchange?.schedule()
         let syncedWindow = connected ? schedule?.activeWindow(at: current) : nil
@@ -571,6 +642,8 @@ final class MacFocusModel {
         activeWindow = syncedWindow
         nextWindow = connected ? schedule?.nextWindow(after: current) : nil
         sessionLockLabel = syncedSessionLocked ? schedule?.sessionLock?.label : nil
+
+        checkDueDesktopAlarms(now: current, syncedWindow: syncedWindow)
 
         let applies = policy.isConfigured && (syncedWindow != nil || isQuickTestActive)
         let configLocked = applies || (policy.isConfigured && syncedSessionLocked)
@@ -597,6 +670,83 @@ final class MacFocusModel {
         enforceWebsitesIfNeeded(policy: policy, now: current)
     }
 
+    private func syncThemeColorsFromExchange() {
+        guard let theme = exchange?.themeColors() else { return }
+        hasSyncedThemeFromApp = true
+        if syncedThemeColors != theme {
+            syncedThemeColors = theme
+            alarmPopup.updateTheme(theme)
+        }
+    }
+
+    private func checkDueDesktopAlarms(now current: Date, syncedWindow: MacRestrictionExchange.Window?) {
+        let alarmSchedule = connected ? exchange?.alarmSchedule() : nil
+        let allSyncedAlarms = alarmSchedule?.alarms ?? []
+        upcomingAlarms = allSyncedAlarms.filter { $0.fireDate > current }.sorted { $0.fireDate < $1.fireDate }
+
+        // Keep firedAlarmIDs bounded by discarding IDs no longer in the schedule.
+        let knownIDs = Set(allSyncedAlarms.map(\.id))
+        if firedAlarmIDs.count > 100 {
+            firedAlarmIDs = firedAlarmIDs.intersection(knownIDs)
+        }
+
+        let previousWindow = lastObservedSyncedWindow
+        lastObservedSyncedWindow = syncedWindow
+        let wasInitialized = hasInitializedBoundaryObserver
+        hasInitializedBoundaryObserver = true
+
+        guard configuration.alarmPopupMode != .off else { return }
+        let shouldPlaySound = configuration.alarmPopupMode == .popupAndSound
+
+        // 1. Primary path: explicit alarm events published by Rulvo (`alarms.json`).
+        let dueAlarms = allSyncedAlarms
+            .filter { event in
+                let elapsed = current.timeIntervalSince(event.fireDate)
+                return elapsed >= 0 && elapsed <= 15 && !firedAlarmIDs.contains(event.id)
+            }
+            .sorted { $0.fireDate < $1.fireDate }
+
+        if let nextDue = dueAlarms.last {
+            for event in dueAlarms { firedAlarmIDs.insert(event.id) }
+            alarmPopup.present(event: nextDue, theme: syncedThemeColors, playSound: shouldPlaySound)
+            return
+        }
+
+        // 2. Fallback path for older Rulvo builds without `alarms.json`:
+        // Fire floating alarm cards on schedule window start/end transitions.
+        guard wasInitialized, alarmSchedule == nil else { return }
+        if previousWindow?.id != syncedWindow?.id {
+            if let started = syncedWindow {
+                let isStudy = started.label?.contains("自习") == true
+                let isExam = started.isExam || started.label?.contains("考试") == true
+                let kind: MacRestrictionExchange.AlarmKind = isExam ? .exam : (isStudy ? .study : .classStart)
+                let title = isExam ? "开始答题" : (isStudy ? "自习开始" : "上课时间")
+                let modeLine = isExam ? "考试模式 ｜ 严格" : (isStudy ? "自习模式 ｜ 严格" : "作息模式 ｜ 严格")
+                let fallbackEvent = MacRestrictionExchange.AlarmEvent(
+                    id: "window.start.\(started.id)",
+                    fireDate: current,
+                    kind: kind,
+                    title: title,
+                    modeLine: modeLine,
+                    soundFileName: nil,
+                    isSilent: false
+                )
+                alarmPopup.present(event: fallbackEvent, theme: syncedThemeColors, playSound: shouldPlaySound)
+            } else if let ended = previousWindow, abs(current.timeIntervalSince(ended.end)) <= 5 {
+                let fallbackEvent = MacRestrictionExchange.AlarmEvent(
+                    id: "window.end.\(ended.id)",
+                    fireDate: current,
+                    kind: .rest,
+                    title: "休息时间",
+                    modeLine: "作息模式 ｜ 严格",
+                    soundFileName: "hengshui-rest-start.caf",
+                    isSilent: false
+                )
+                alarmPopup.present(event: fallbackEvent, theme: syncedThemeColors, playSound: shouldPlaySound)
+            }
+        }
+    }
+
     private func publishHeartbeatIfNeeded(now current: Date, policy: MacApplicationRestrictionPolicy) {
         guard let exchange else {
             connected = false
@@ -614,6 +764,7 @@ final class MacFocusModel {
             allowedCount: configuration.allowed.count,
             websiteRuleCount: configuration.websiteBlockingEnabled ? configuration.blockedDomains.count : 0,
             enforcementMode: configuration.enforcementMode.rawValue,
+            alarmPopupMode: configuration.alarmPopupMode.rawValue,
             version: Self.companionVersion
         )
         do {

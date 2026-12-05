@@ -73,6 +73,7 @@ struct RulvoMacApp: App {
         Divider()
         Button("打开屏蔽设置", action: showSettings)
         Button("打开格律 App") { model.openRulvoApp() }
+        Button("预览右下角闹铃浮窗") { model.previewAlarmPopup(kind: .rest) }
         if model.isQuickTestActive {
             Button("立即结束测试") { model.stopQuickTest() }
         } else if !model.configurationLocked && model.configuration.policy.isConfigured {
@@ -104,6 +105,7 @@ private enum DashboardTab: String, CaseIterable, Identifiable {
     case overview
     case applications
     case websites
+    case alarms
     case protection
 
     var id: String { rawValue }
@@ -113,6 +115,7 @@ private enum DashboardTab: String, CaseIterable, Identifiable {
         case .overview: "状态概览"
         case .applications: "应用屏蔽"
         case .websites: "网站屏蔽"
+        case .alarms: "闹铃浮窗"
         case .protection: "守护与高级"
         }
     }
@@ -122,6 +125,7 @@ private enum DashboardTab: String, CaseIterable, Identifiable {
         case .overview: "gauge.with.dots.needle.33percent"
         case .applications: "square.grid.2x2"
         case .websites: "globe"
+        case .alarms: "bell.badge"
         case .protection: "lock.shield"
         }
     }
@@ -154,6 +158,10 @@ private struct RulvoMacDashboardView: View {
                 websitesTab
                     .tabItem { Label(DashboardTab.websites.title, systemImage: DashboardTab.websites.systemImage) }
                     .tag(DashboardTab.websites)
+
+                alarmsTab
+                    .tabItem { Label(DashboardTab.alarms.title, systemImage: DashboardTab.alarms.systemImage) }
+                    .tag(DashboardTab.alarms)
 
                 protectionTab
                     .tabItem { Label(DashboardTab.protection.title, systemImage: DashboardTab.protection.systemImage) }
@@ -264,6 +272,11 @@ private struct RulvoMacDashboardView: View {
                                 ? "已开启（\(model.configuration.blockedDomains.count) 个域名）"
                                 : "未开启",
                             color: model.configuration.websiteBlockingEnabled ? .primary : .secondary
+                        )
+                        statusRow(
+                            title: "桌面闹铃浮窗",
+                            value: model.configuration.alarmPopupMode.title,
+                            color: model.configuration.alarmPopupMode == .off ? .secondary : .primary
                         )
                         if let next = model.nextWindow {
                             statusRow(
@@ -636,7 +649,109 @@ private struct RulvoMacDashboardView: View {
         }
     }
 
-    // MARK: - Tab 4: Protection & Advanced
+    // MARK: - Tab 4: Desktop Alarm Popup
+
+    private var alarmsTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                GroupBox("右下角悬浮闹铃卡片") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Picker("提醒方式", selection: Binding(
+                            get: { model.configuration.alarmPopupMode },
+                            set: { model.setAlarmPopupMode($0) }
+                        )) {
+                            ForEach(MacAlarmPopupMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+
+                        Text(model.configuration.alarmPopupMode.summary)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+
+                        Divider()
+
+                        HStack(spacing: 10) {
+                            let themeColor = MacThemeColorParser.color(
+                                from: model.syncedThemeColors.primaryHex,
+                                fallback: Color(red: 0.14, green: 0.23, blue: 0.40)
+                            )
+                            Circle()
+                                .fill(themeColor)
+                                .frame(width: 18, height: 18)
+                                .overlay(Circle().strokeBorder(Color.primary.opacity(0.15), lineWidth: 1))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(model.hasSyncedThemeFromApp ? "已自动跟随格律 App 主题色" : "默认格律主题色（打开新版格律后自动同步）")
+                                    .font(.callout.weight(.medium))
+                                Text("当前主色：\(model.syncedThemeColors.primaryHex)")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+
+                        Divider()
+
+                        HStack(spacing: 10) {
+                            Button("预览：休息时间", systemImage: "bell.badge") {
+                                model.previewAlarmPopup(kind: .rest)
+                            }
+                            .buttonStyle(.borderedProminent)
+
+                            Button("预览：上课铃", systemImage: "bell.fill") {
+                                model.previewAlarmPopup(kind: .classStart)
+                            }
+                            .buttonStyle(.bordered)
+
+                            Button("关闭当前预览") {
+                                model.dismissActiveAlarmPopup()
+                            }
+                            .buttonStyle(.borderless)
+                            Spacer()
+                        }
+                    }
+                    .padding(6)
+                }
+
+                GroupBox("已同步的待触发闹铃（\(model.upcomingAlarms.count)）") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if model.upcomingAlarms.isEmpty {
+                            Text("当前没有待触发的同步闹铃。在格律 App 开始作息、自习或考试后，所有到点铃声都会自动出现在这里（旧版格律也会按屏蔽时间窗边界自动触发提醒）。")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 6)
+                        } else {
+                            ForEach(model.upcomingAlarms.prefix(15)) { alarm in
+                                HStack(spacing: 10) {
+                                    Text(alarm.kind.tagTitle)
+                                        .font(.caption.weight(.bold))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                                        .foregroundStyle(Color.accentColor)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(alarm.title)
+                                            .fontWeight(.medium)
+                                        Text(alarm.modeLine)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text(alarm.fireDate.formatted(date: .omitted, time: .shortened))
+                                        .font(.callout.monospacedDigit().weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+                    .padding(6)
+                }
+            }
+        }
+    }
+
+    // MARK: - Tab 5: Protection & Advanced
 
     private var protectionTab: some View {
         ScrollView {

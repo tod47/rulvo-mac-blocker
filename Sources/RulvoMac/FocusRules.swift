@@ -27,6 +27,33 @@ enum MacEnforcementMode: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum MacAlarmPopupMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case popupAndSound
+    case popupOnly
+    case off
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .popupAndSound: "右下角浮窗 + 响铃（推荐）"
+        case .popupOnly: "仅右下角浮窗（静音不响铃）"
+        case .off: "关闭桌面闹铃浮窗"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .popupAndSound:
+            "到点在屏幕右下角弹出跟随格律主题色的闹铃卡片，并循环播放铃声（30 秒后自动停铃），滑动即可关闭。"
+        case .popupOnly:
+            "到点仅在屏幕右下角弹出主题色提醒卡片，不播放声音，适合图书馆或静音办公。"
+        case .off:
+            "不接管桌面闹铃，仍由 macOS 原生通知中心处理。"
+        }
+    }
+}
+
 enum MacFocusRules {
     static let essential: Set<String> = [
         "com.apple.finder",

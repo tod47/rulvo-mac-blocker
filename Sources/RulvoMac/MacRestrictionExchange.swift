@@ -16,11 +16,72 @@ struct MacRestrictionExchange: Sendable {
         var allowedCount: Int? = nil
         var websiteRuleCount: Int? = nil
         var enforcementMode: String? = nil
+        var alarmPopupMode: String? = nil
         var version: String? = nil
 
         func isCurrent(at date: Date) -> Bool {
             (-2...15).contains(date.timeIntervalSince(updatedAt))
         }
+
+        var handlesDesktopAlarms: Bool {
+            guard let alarmPopupMode else { return false }
+            return alarmPopupMode == "popupAndSound" || alarmPopupMode == "popupOnly"
+        }
+    }
+
+    struct ThemeColors: Codable, Equatable, Sendable {
+        let primaryHex: String
+        var softAccentHex: String? = nil
+        var darkPrimaryHex: String? = nil
+        var darkSoftAccentHex: String? = nil
+        var darkSurfaceHex: String? = nil
+        var updatedAt: Date = Date()
+
+        static let `default` = ThemeColors(
+            primaryHex: "#233A66",
+            softAccentHex: "#DCE1EC",
+            darkPrimaryHex: "#B8C7E6",
+            darkSoftAccentHex: "#2F3A52",
+            darkSurfaceHex: "#1E2430",
+            updatedAt: .distantPast
+        )
+    }
+
+    enum AlarmKind: String, Codable, Equatable, Sendable {
+        case classStart
+        case study
+        case exam
+        case rest
+        case test
+
+        var tagTitle: String {
+            switch self {
+            case .classStart: "上课"
+            case .study: "自习"
+            case .exam: "考试"
+            case .rest: "休息"
+            case .test: "测试"
+            }
+        }
+
+        var isQuietStyle: Bool {
+            self == .rest || self == .test
+        }
+    }
+
+    struct AlarmEvent: Codable, Equatable, Identifiable, Sendable {
+        let id: String
+        let fireDate: Date
+        let kind: AlarmKind
+        let title: String
+        let modeLine: String
+        var soundFileName: String? = nil
+        var isSilent: Bool = false
+    }
+
+    struct AlarmSchedule: Codable, Equatable, Sendable {
+        var alarms: [AlarmEvent]
+        var updatedAt: Date = Date()
     }
 
     struct Window: Codable, Equatable, Sendable {
@@ -84,7 +145,6 @@ struct MacRestrictionExchange: Sendable {
             if activeWindow(at: date) != nil { return true }
             if sessionLock?.isActive(at: date) == true {
                 if let hardcoreDeadline, date >= hardcoreDeadline {
-                    // Respect expired hardcore deadline for ordinary sessions unless an exam/reservation is still live.
                     let hasExamOrReservation = windows.contains {
                         ($0.isExam && $0.end > date) || ($0.isReservation && $0.isActive(at: date))
                     }
@@ -93,9 +153,6 @@ struct MacRestrictionExchange: Sendable {
                 return true
             }
 
-            // Backward-compatible break-lock inference for live ordinary/exam sessions:
-            // Returning to Home clears `hengshui.class.*` and `hengshui.exam.*` from `windows`,
-            // so any remaining un-expired non-reservation window indicates an in-progress session.
             let hasLiveSessionWindow = windows.contains { window in
                 !window.isReservation
                     && window.end > date
@@ -103,8 +160,6 @@ struct MacRestrictionExchange: Sendable {
             }
             if hasLiveSessionWindow { return true }
 
-            // For a reserved day that has already started, keep configuration locked across its breaks
-            // until that reserved day's final window finishes; future-day reservations remain unlocked while idle.
             var boundsByDay: [String: (start: Date, end: Date)] = [:]
             for window in windows where window.isReservation && window.end > window.start {
                 guard let key = window.reservationDateKey else { continue }
@@ -151,8 +206,6 @@ struct MacRestrictionExchange: Sendable {
             return Self(directory: container.appendingPathComponent("MacRestrictions/v2", isDirectory: true))
         }
         #if os(macOS)
-        // Unsandboxed open-source builds without team App Group provisioning
-        // still share the standard macOS Group Containers location.
         let fallback = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Group Containers", isDirectory: true)
             .appendingPathComponent(groupIdentifier, isDirectory: true)
@@ -171,12 +224,30 @@ struct MacRestrictionExchange: Sendable {
         read(Schedule.self, name: "schedule.json")
     }
 
+    func themeColors() -> ThemeColors? {
+        read(ThemeColors.self, name: "theme.json")
+    }
+
+    func alarmSchedule() -> AlarmSchedule? {
+        read(AlarmSchedule.self, name: "alarms.json")
+    }
+
     func publishServiceStatus(_ status: ServiceStatus) throws {
         try write(status, name: "service.json")
     }
 
     func publishSchedule(_ schedule: Schedule) throws {
         try write(schedule, name: "schedule.json")
+        Self.postChangeNotification()
+    }
+
+    func publishThemeColors(_ colors: ThemeColors) throws {
+        try write(colors, name: "theme.json")
+        Self.postChangeNotification()
+    }
+
+    func publishAlarmSchedule(_ alarms: AlarmSchedule) throws {
+        try write(alarms, name: "alarms.json")
         Self.postChangeNotification()
     }
 
