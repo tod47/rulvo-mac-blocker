@@ -1,0 +1,824 @@
+import AppKit
+import SwiftUI
+
+@MainActor
+final class RulvoMacAppDelegate: NSObject, NSApplicationDelegate {
+    weak var model: MacFocusModel?
+    private var allowSystemShutdown = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.allowSystemShutdown = true }
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if allowSystemShutdown { return .terminateNow }
+        if model?.isLockedByActiveSession == true {
+            return .terminateCancel
+        }
+        return .terminateNow
+    }
+}
+
+@main
+struct RulvoMacApp: App {
+    @NSApplicationDelegateAdaptor(RulvoMacAppDelegate.self) private var appDelegate
+    @State private var model = MacFocusModel()
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Scene {
+        Window("格律 · Mac 应用屏蔽伴侣", id: "restrictions") {
+            RulvoMacDashboardView(model: model)
+                .onAppear {
+                    appDelegate.model = model
+                    model.refreshSystemServiceStates()
+                }
+                .onOpenURL { _ in showSettings() }
+        }
+        .defaultSize(width: 660, height: 540)
+        .windowResizability(.contentMinSize)
+
+        MenuBarExtra {
+            menuBarContent
+        } label: {
+            menuBarLabel
+        }
+    }
+
+    @ViewBuilder
+    private var menuBarLabel: some View {
+        if model.restrictionInEffect, let countdown = model.remainingCountdownText {
+            Label(countdown, systemImage: "lock.shield.fill")
+        } else {
+            Label("格律应用屏蔽", systemImage: model.restrictionInEffect ? "lock.shield.fill" : "shield")
+        }
+    }
+
+    @ViewBuilder
+    private var menuBarContent: some View {
+        Text(menuBarStatusLine)
+            .font(.headline)
+        if let countdown = model.remainingCountdownText {
+            Text("\(model.activeSessionTitle) · \(countdown)")
+        }
+        Divider()
+        Button("打开屏蔽设置", action: showSettings)
+        Button("打开格律 App") { model.openRulvoApp() }
+        if model.isQuickTestActive {
+            Button("立即结束测试") { model.stopQuickTest() }
+        } else if !model.restrictionInEffect && model.configuration.policy.isConfigured {
+            Button("测试屏蔽 15 秒") { model.startQuickTest() }
+        }
+        Divider()
+        Button(model.isLockedByActiveSession ? "屏蔽时段内不可退出" : "退出屏蔽服务") {
+            NSApp.terminate(nil)
+        }
+        .disabled(model.isLockedByActiveSession)
+    }
+
+    private var menuBarStatusLine: String {
+        if !model.connected { return "未连接到格律共享容器" }
+        if model.restrictionInEffect { return "正在执行严格屏蔽" }
+        if !model.configuration.policy.isConfigured { return "尚未配置屏蔽规则" }
+        return "已就绪 · 等待格律开始学习"
+    }
+
+    private func showSettings() {
+        appDelegate.model = model
+        openWindow(id: "restrictions")
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+private enum DashboardTab: String, CaseIterable, Identifiable {
+    case overview
+    case applications
+    case websites
+    case protection
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .overview: "状态概览"
+        case .applications: "应用屏蔽"
+        case .websites: "网站屏蔽"
+        case .protection: "守护与高级"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .overview: "gauge.with.dots.needle.33percent"
+        case .applications: "square.grid.2x2"
+        case .websites: "globe"
+        case .protection: "lock.shield"
+        }
+    }
+}
+
+private struct AppPickerSheetState: Identifiable {
+    let allowed: Bool
+    var id: Bool { allowed }
+}
+
+private struct RulvoMacDashboardView: View {
+    let model: MacFocusModel
+    @State private var selectedTab: DashboardTab = .overview
+    @State private var pickerSheet: AppPickerSheetState?
+    @State private var newDomainInput = ""
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerBanner
+            Divider()
+            TabView(selection: $selectedTab) {
+                overviewTab
+                    .tabItem { Label(DashboardTab.overview.title, systemImage: DashboardTab.overview.systemImage) }
+                    .tag(DashboardTab.overview)
+
+                applicationsTab
+                    .tabItem { Label(DashboardTab.applications.title, systemImage: DashboardTab.applications.systemImage) }
+                    .tag(DashboardTab.applications)
+
+                websitesTab
+                    .tabItem { Label(DashboardTab.websites.title, systemImage: DashboardTab.websites.systemImage) }
+                    .tag(DashboardTab.websites)
+
+                protectionTab
+                    .tabItem { Label(DashboardTab.protection.title, systemImage: DashboardTab.protection.systemImage) }
+                    .tag(DashboardTab.protection)
+            }
+            .padding(16)
+        }
+        .frame(minWidth: 640, minHeight: 500)
+        .sheet(item: $pickerSheet) { state in
+            InstalledAppPickerSheet(model: model, allowed: state.allowed)
+        }
+    }
+
+    private var headerBanner: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(statusColor.opacity(0.16))
+                    .frame(width: 40, height: 40)
+                Image(systemName: model.restrictionInEffect ? "lock.shield.fill" : "shield.lefthalf.filled")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(statusColor)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text("格律 Mac 屏蔽伴侣")
+                        .font(.headline)
+                    Text("v\(MacFocusModel.companionVersion)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                }
+                Text(headerSubtitle)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if let countdown = model.remainingCountdownText {
+                Text(countdown)
+                    .font(.callout.monospacedDigit().weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(Color.orange.opacity(0.16)))
+                    .foregroundStyle(.orange)
+            }
+
+            Button("打开格律") {
+                model.openRulvoApp()
+            }
+            .buttonStyle(.bordered)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .background(.bar)
+    }
+
+    private var statusColor: Color {
+        if !model.connected { return .red }
+        if model.restrictionInEffect { return .orange }
+        if model.configuration.policy.isConfigured { return .green }
+        return .secondary
+    }
+
+    private var headerSubtitle: String {
+        if !model.connected { return "无法写入共享容器，请检查格律 App 是否已安装并允许访问共享数据。" }
+        if model.restrictionInEffect { return "\(model.activeSessionTitle) · 配置已锁定" }
+        if !model.configuration.policy.isConfigured { return "请先在「应用屏蔽」或「网站屏蔽」中设置规则" }
+        return "已与格律建立连接 · 生效方式：\(model.configuration.enforcementMode.title)"
+    }
+
+    // MARK: - Tab 1: Overview
+
+    private var overviewTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                GroupBox("当前状态") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        statusRow(
+                            title: "格律联动状态",
+                            value: model.connected ? "已连接（实时监听）" : "未连接",
+                            color: model.connected ? .green : .red
+                        )
+                        statusRow(
+                            title: "应用屏蔽策略",
+                            value: "\(model.configuration.scope.shortTitle) · 白名单 \(model.configuration.allowed.count) 个 · \(model.configuration.enforcementMode.title)",
+                            color: .primary
+                        )
+                        statusRow(
+                            title: "网站屏蔽策略",
+                            value: model.configuration.websiteBlockingEnabled
+                                ? "已开启（\(model.configuration.blockedDomains.count) 个域名）"
+                                : "未开启",
+                            color: model.configuration.websiteBlockingEnabled ? .primary : .secondary
+                        )
+                        if let next = model.nextWindow {
+                            statusRow(
+                                title: "下一个预约时段",
+                                value: "\(next.label ?? "屏蔽时段") · \(next.start.formatted(date: .omitted, time: .shortened)) - \(next.end.formatted(date: .omitted, time: .shortened))",
+                                color: .orange
+                            )
+                        }
+
+                        Divider()
+
+                        HStack(spacing: 10) {
+                            if model.isQuickTestActive {
+                                Button("立即结束测试", role: .destructive) {
+                                    model.stopQuickTest()
+                                }
+                                .buttonStyle(.borderedProminent)
+                            } else {
+                                Button("测试当前规则（15 秒）", systemImage: "play.circle") {
+                                    model.startQuickTest()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(model.restrictionInEffect || !model.configuration.policy.isConfigured)
+                            }
+
+                            Button("刷新应用列表", systemImage: "arrow.clockwise") {
+                                Task { await model.rescanInstalledApps() }
+                            }
+                            .disabled(model.isScanningApps)
+
+                            Spacer()
+                        }
+
+                        if let msg = model.systemMessage {
+                            Text(msg)
+                                .font(.footnote)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    .padding(6)
+                }
+
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("最近拦截记录")
+                                .font(.headline)
+                            Spacer()
+                            if !model.recentEvents.isEmpty {
+                                Button("清空") { model.clearRecentEvents() }
+                                    .buttonStyle(.borderless)
+                                    .font(.caption)
+                            }
+                        }
+
+                        if model.recentEvents.isEmpty {
+                            Text("暂无拦截记录。开始格律严格模式或点击上方“测试当前规则”即可验证效果。")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 8)
+                        } else {
+                            ForEach(model.recentEvents.prefix(12)) { event in
+                                HStack(spacing: 10) {
+                                    Image(systemName: event.isWebsite ? "globe" : "app.badge.checkmark")
+                                        .foregroundStyle(.orange)
+                                        .frame(width: 18)
+                                    Text(event.targetName)
+                                        .fontWeight(.medium)
+                                    Text(event.detail)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text(event.timestamp.formatted(date: .omitted, time: .standard))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+                    .padding(6)
+                }
+            }
+        }
+    }
+
+    private func statusRow(title: String, value: String, color: Color) -> some View {
+        HStack {
+            Text(title)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .foregroundStyle(color)
+                .fontWeight(.medium)
+        }
+        .font(.callout)
+    }
+
+    // MARK: - Tab 2: Applications
+
+    private var applicationsTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                GroupBox("屏蔽范围与执行方式") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Picker("屏蔽范围", selection: Binding(
+                            get: { model.configuration.scope },
+                            set: { model.setScope($0) }
+                        )) {
+                            ForEach(MacRestrictionScope.allCases) { scope in
+                                Text(scope.title).tag(scope)
+                            }
+                        }
+                        .disabled(model.restrictionInEffect)
+
+                        Picker("拦截动作", selection: Binding(
+                            get: { model.configuration.enforcementMode },
+                            set: { model.setEnforcementMode($0) }
+                        )) {
+                            ForEach(MacEnforcementMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .disabled(model.restrictionInEffect)
+
+                        Text(model.configuration.enforcementMode.summary)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(6)
+                }
+
+                switch model.configuration.scope {
+                case .allApplications:
+                    GroupBox("全部应用模式说明") {
+                        Text("学习时段会自动拦截所有普通桌面应用（包括副屏和后台运行中的软件）。格律、访达、系统设置等核心组件自动豁免，可在下方添加「始终允许」的白名单学习软件。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(6)
+                    }
+
+                case .selectedApplications:
+                    applicationListSection(
+                        title: "屏蔽名单（黑名单）",
+                        emptyHint: "尚未选择要屏蔽的应用，点击下方从已安装应用列表中勾选。",
+                        targets: model.configuration.blocked,
+                        allowed: false
+                    )
+
+                case .selectedCategories:
+                    GroupBox("按应用分类屏蔽") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 120))], alignment: .leading, spacing: 6) {
+                                ForEach(MacApplicationCategory.available) { category in
+                                    Toggle(category.title, isOn: Binding(
+                                        get: { model.configuration.categories.contains(category.id) },
+                                        set: { model.setCategory(category.id, enabled: $0) }
+                                    ))
+                                    .disabled(model.restrictionInEffect)
+                                }
+                            }
+                            Text("已内置微信、QQ、Steam、Discord、B站、Spotify 等常见非商店软件分类映射；如需精确放行，可加入下方白名单。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(6)
+                    }
+                }
+
+                applicationListSection(
+                    title: "始终允许（白名单）",
+                    emptyHint: "未添加白名单。建议将笔记软件、PDF 阅读器或学习工具加入始终允许。",
+                    targets: model.configuration.allowed,
+                    allowed: true
+                )
+
+                if let message = model.selectionMessage {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+    }
+
+    private func applicationListSection(
+        title: String,
+        emptyHint: String,
+        targets: [MacFocusTarget],
+        allowed: Bool
+    ) -> some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text(title)
+                        .font(.headline)
+                    Text("(\(targets.count))")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("从列表选择", systemImage: "plus.app") {
+                        pickerSheet = AppPickerSheetState(allowed: allowed)
+                    }
+                    .disabled(model.restrictionInEffect)
+
+                    Button("访达添加…", systemImage: "folder") {
+                        model.chooseApplicationsViaFinder(allowed: allowed)
+                    }
+                    .disabled(model.restrictionInEffect)
+                }
+
+                if targets.isEmpty {
+                    Text(emptyHint)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 6)
+                } else {
+                    LazyVStack(spacing: 6) {
+                        ForEach(targets) { target in
+                            HStack(spacing: 10) {
+                                Image(nsImage: model.icon(for: target))
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(width: 22, height: 22)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(target.name)
+                                    Text(target.id)
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                }
+                                Spacer()
+                                Button {
+                                    model.removeApplication(target, allowed: allowed)
+                                } label: {
+                                    Image(systemName: "minus.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(model.restrictionInEffect)
+                                .accessibilityLabel("移除 \(target.name)")
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .padding(6)
+        }
+    }
+
+    // MARK: - Tab 3: Websites
+
+    private var websitesTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                GroupBox("浏览器网站屏蔽") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Toggle("严格时段自动关闭黑名单网站标签页", isOn: Binding(
+                            get: { model.configuration.websiteBlockingEnabled },
+                            set: { model.setWebsiteBlockingEnabled($0) }
+                        ))
+                        .disabled(model.restrictionInEffect)
+
+                        Text("支持 Safari、Google Chrome、Microsoft Edge、Arc、Brave、Vivaldi。允许继续用浏览器查学习资料，同时自动关闭娱乐/摸鱼网站的标签页。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+
+                        if !model.automationDeniedBrowsers.isEmpty {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                Text("需要授予对 \(model.automationDeniedBrowsers.joined(separator: "、")) 的「自动化」控制权限。")
+                                    .font(.footnote)
+                                Spacer()
+                                Button("前往系统设置") {
+                                    model.openAutomationPrivacySettings()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(8)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
+                        }
+                    }
+                    .padding(6)
+                }
+
+                GroupBox("快捷预设包") {
+                    HStack(spacing: 8) {
+                        ForEach(MacWebsitePreset.presets) { preset in
+                            Button("+ \(preset.title)") {
+                                model.applyWebsitePreset(preset)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(model.restrictionInEffect)
+                        }
+                        Spacer()
+                    }
+                    .padding(6)
+                }
+
+                GroupBox("黑名单域名（\(model.configuration.blockedDomains.count)）") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            TextField("输入域名或网址，如 bilibili.com, youtube.com", text: $newDomainInput)
+                                .textFieldStyle(.roundedBorder)
+                                .disabled(model.restrictionInEffect)
+                                .onSubmit(addDomain)
+
+                            Button("添加", action: addDomain)
+                                .buttonStyle(.borderedProminent)
+                                .disabled(model.restrictionInEffect || newDomainInput.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                            if !model.configuration.blockedDomains.isEmpty {
+                                Button("清空", role: .destructive) {
+                                    model.clearWebsiteDomains()
+                                }
+                                .disabled(model.restrictionInEffect)
+                            }
+                        }
+
+                        if let message = model.selectionMessage {
+                            Text(message)
+                                .font(.footnote)
+                                .foregroundStyle(.orange)
+                        }
+
+                        if model.configuration.blockedDomains.isEmpty {
+                            Text("暂未添加网站规则。可以点上方快捷预设包一键加入常见娱乐网站。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 6)
+                        } else {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 170))], alignment: .leading, spacing: 6) {
+                                ForEach(model.configuration.blockedDomains, id: \.self) { domain in
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "globe")
+                                            .foregroundStyle(.secondary)
+                                            .font(.caption)
+                                        Text(domain)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Spacer()
+                                        Button {
+                                            model.removeWebsiteDomain(domain)
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .disabled(model.restrictionInEffect)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
+                                }
+                            }
+                        }
+                    }
+                    .padding(6)
+                }
+            }
+        }
+    }
+
+    private func addDomain() {
+        if model.addWebsiteDomain(newDomainInput) {
+            newDomainInput = ""
+        }
+    }
+
+    // MARK: - Tab 4: Protection & Advanced
+
+    private var protectionTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                GroupBox("自启动与防绕过守护") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Toggle("登录 Mac 时自动启动屏蔽服务", isOn: Binding(
+                            get: { model.loginItemEnabled },
+                            set: { model.setLoginItemEnabled($0) }
+                        ))
+                        .disabled(model.isLockedByActiveSession)
+
+                        Text("当前登录项状态：\(model.loginItemStatus)")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+
+                        Divider()
+
+                        Toggle("开启防强退守护（LaunchAgent 自动重启）", isOn: Binding(
+                            get: { model.watchdogInstalled },
+                            set: { model.setWatchdogInstalled($0) }
+                        ))
+                        .disabled(model.isLockedByActiveSession)
+
+                        Text("开启后，若在严格时段内被强行结束进程（如活动监视器强杀），系统会在约 2 秒内自动重新拉起并继续执行剩余时间窗。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+
+                        Divider()
+
+                        Toggle("严格时段内同时拦截「活动监视器」与终端", isOn: Binding(
+                            get: { model.configuration.blockSystemBypassTools },
+                            set: { model.setBlockSystemBypassTools($0) }
+                        ))
+                        .disabled(model.restrictionInEffect)
+
+                        Text("硬核防自杀选项：开启后在学习时段无法打开活动监视器、Terminal、iTerm2、Warp 等终端工具。如果你学习时需要写代码/用终端，请保持关闭。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(6)
+                }
+
+                GroupBox("界面提示与诊断") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Toggle("拦截应用或网站时弹出格律 Shield 遮罩提示", isOn: Binding(
+                            get: { model.configuration.showShieldOverlay },
+                            set: { model.setShowShieldOverlay($0) }
+                        ))
+
+                        Divider()
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("共享通信目录（App Group）")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Text(model.exchangeDirectoryPath)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(6)
+                }
+
+                if let msg = model.systemMessage {
+                    Text(msg)
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Installed App Picker Sheet
+
+private struct InstalledAppPickerSheet: View {
+    let model: MacFocusModel
+    let allowed: Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var searchText = ""
+
+    private var selectedIDs: Set<String> {
+        Set((allowed ? model.configuration.allowed : model.configuration.blocked).map(\.id))
+    }
+
+    private var filteredApps: [DiscoveredMacApp] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return model.installedApps }
+        return model.installedApps.filter {
+            $0.name.lowercased().contains(query) || $0.id.contains(query)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(allowed ? "选择始终允许的应用（白名单）" : "选择学习时要屏蔽的应用")
+                        .font(.headline)
+                    Text("已自动扫描应用程序目录与当前运行中的软件")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("访达添加…") {
+                    model.chooseApplicationsViaFinder(allowed: allowed)
+                }
+                Button("完成") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+            }
+            .padding(16)
+
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("搜索应用名称或 Bundle ID…", text: $searchText)
+                    .textFieldStyle(.plain)
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+            .padding(.horizontal, 16)
+            .padding(.bottom, 10)
+
+            Divider()
+
+            if model.isScanningApps && model.installedApps.isEmpty {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在扫描已安装的 Mac 应用…")
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(filteredApps) { app in
+                    let isSelected = selectedIDs.contains(app.id)
+                    HStack(spacing: 10) {
+                        Toggle("", isOn: Binding(
+                            get: { isSelected },
+                            set: { _ in model.toggleApplication(app, allowed: allowed) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.checkbox)
+
+                        Image(nsImage: model.icon(for: app))
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 24, height: 24)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 6) {
+                                Text(app.name)
+                                    .fontWeight(.medium)
+                                if app.isRunning {
+                                    Text("运行中")
+                                        .font(.caption2)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.green.opacity(0.15)))
+                                        .foregroundStyle(.green)
+                                }
+                                if let category = MacApplicationCategory.title(for: app.categoryID) {
+                                    Text(category)
+                                        .font(.caption2)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Text(app.id)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        model.toggleApplication(app, allowed: allowed)
+                    }
+                }
+                .listStyle(.inset)
+            }
+        }
+        .frame(width: 520, height: 460)
+        .task {
+            if model.installedApps.isEmpty {
+                await model.rescanInstalledApps()
+            }
+        }
+    }
+}

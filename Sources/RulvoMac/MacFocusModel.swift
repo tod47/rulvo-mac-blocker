@@ -1,0 +1,748 @@
+import AppKit
+import Foundation
+import Observation
+import UniformTypeIdentifiers
+
+struct MacFocusTarget: Codable, Identifiable, Equatable, Hashable, Sendable {
+    let id: String
+    let name: String
+    var bundlePath: String? = nil
+}
+
+struct MacBlockEvent: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    let timestamp: Date
+    let targetName: String
+    let detail: String
+    let isWebsite: Bool
+}
+
+extension Notification.Name {
+    static let rulvoMacExchangeDidChange = Notification.Name("com.hengshuimode.simulator.mac.exchangeDidChange")
+}
+
+private let darwinChangeCallback: CFNotificationCallback = { _, _, _, _, _ in
+    NotificationCenter.default.post(name: .rulvoMacExchangeDidChange, object: nil)
+}
+
+@MainActor
+@Observable
+final class MacFocusModel {
+    static let companionVersion = "1.0.0"
+
+    struct Configuration: Codable, Equatable {
+        var scope: MacRestrictionScope = .allApplications
+        var blocked: [MacFocusTarget] = []
+        var allowed: [MacFocusTarget] = []
+        var categories: Set<String> = []
+        var enforcementMode: MacEnforcementMode = .terminate
+        var blockSystemBypassTools: Bool = false
+        var websiteBlockingEnabled: Bool = false
+        var blockedDomains: [String] = []
+        var showShieldOverlay: Bool = true
+
+        init() {}
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            scope = try container.decodeIfPresent(MacRestrictionScope.self, forKey: .scope) ?? .allApplications
+            blocked = try container.decodeIfPresent([MacFocusTarget].self, forKey: .blocked) ?? []
+            allowed = try container.decodeIfPresent([MacFocusTarget].self, forKey: .allowed) ?? []
+            categories = try container.decodeIfPresent(Set<String>.self, forKey: .categories) ?? []
+            enforcementMode = try container.decodeIfPresent(MacEnforcementMode.self, forKey: .enforcementMode) ?? .terminate
+            blockSystemBypassTools = try container.decodeIfPresent(Bool.self, forKey: .blockSystemBypassTools) ?? false
+            websiteBlockingEnabled = try container.decodeIfPresent(Bool.self, forKey: .websiteBlockingEnabled) ?? false
+            blockedDomains = try container.decodeIfPresent([String].self, forKey: .blockedDomains) ?? []
+            showShieldOverlay = try container.decodeIfPresent(Bool.self, forKey: .showShieldOverlay) ?? true
+        }
+
+        var policy: MacApplicationRestrictionPolicy {
+            MacApplicationRestrictionPolicy(
+                scope: scope,
+                blockedIdentifiers: Set(blocked.map(\.id)),
+                allowedIdentifiers: Set(allowed.map(\.id)),
+                categories: categories,
+                blockSystemBypassTools: blockSystemBypassTools,
+                websiteBlockingEnabled: websiteBlockingEnabled,
+                blockedDomains: Set(blockedDomains)
+            )
+        }
+    }
+
+    private(set) var configuration = Configuration()
+    private(set) var connected = false
+    private(set) var restrictionInEffect = false
+    private(set) var activeWindow: MacRestrictionExchange.Window?
+    private(set) var nextWindow: MacRestrictionExchange.Window?
+    private(set) var quickTestEndsAt: Date?
+    private(set) var selectionMessage: String?
+    private(set) var systemMessage: String?
+    private(set) var installedApps: [DiscoveredMacApp] = []
+    private(set) var isScanningApps = false
+    private(set) var recentEvents: [MacBlockEvent] = []
+    private(set) var automationDeniedBrowsers: [String] = []
+    private(set) var loginItemEnabled = LoginItemManager.isEnabled
+    private(set) var loginItemStatus = LoginItemManager.statusDescription
+    private(set) var watchdogInstalled = WatchdogLaunchAgent.isInstalled
+    private(set) var now = Date()
+
+    var isQuickTestActive: Bool {
+        guard let quickTestEndsAt else { return false }
+        return quickTestEndsAt > now
+    }
+
+    var isLockedByActiveSession: Bool {
+        restrictionInEffect && !isQuickTestActive
+    }
+
+    var exchangeDirectoryPath: String {
+        exchange?.directory.path ?? "未找到共享容器"
+    }
+
+    var activeSessionTitle: String {
+        if isQuickTestActive { return "15 秒规则测试中" }
+        if let label = activeWindow?.label, !label.isEmpty { return label }
+        return "严格模式屏蔽中"
+    }
+
+    var remainingCountdownText: String? {
+        let endDate = isQuickTestActive ? quickTestEndsAt : activeWindow?.end
+        guard let endDate else { return nil }
+        let seconds = max(0, Int(ceil(endDate.timeIntervalSince(now))))
+        guard seconds > 0 else { return nil }
+        let hours = seconds / 3600
+        let minutes = (seconds % 3600) / 60
+        let secs = seconds % 60
+        if hours > 0 {
+            return String(format: "剩余 %d:%02d:%02d", hours, minutes, secs)
+        }
+        return String(format: "剩余 %02d:%02d", minutes, secs)
+    }
+
+    private let workspace = NSWorkspace.shared
+    private let exchange = MacRestrictionExchange.production()
+    private let shieldOverlay = ShieldOverlayController()
+    private let instanceID = UUID()
+    private var lastHeartbeat: Date?
+    private var pendingTerminations: [pid_t: Date] = [:]
+    private var lastHideAttempts: [pid_t: Date] = [:]
+    private var lastBrowserCheckAt: Date?
+    private var isCheckingBrowsers = false
+    private var categoryCache: [String: String] = [:]
+
+    @ObservationIgnored private var refreshTimer: Timer?
+    @ObservationIgnored private var observers: [any NSObjectProtocol] = []
+    @ObservationIgnored private var directoryWatcher: DispatchSourceFileSystemObject?
+    @ObservationIgnored private var directoryFileDescriptor: Int32 = -1
+    private static let configurationKey = "rulvo.mac.restriction.configuration.v1"
+
+    init() {
+        loadConfiguration()
+        setupObservers()
+        startDirectoryWatcher()
+        startTimer()
+        refresh()
+        Task { await rescanInstalledApps() }
+    }
+
+    // MARK: - Configuration Mutations
+
+    func setScope(_ scope: MacRestrictionScope) {
+        guard !restrictionInEffect else { return }
+        configuration.scope = scope
+        saveConfiguration()
+    }
+
+    func setEnforcementMode(_ mode: MacEnforcementMode) {
+        guard !restrictionInEffect else { return }
+        configuration.enforcementMode = mode
+        saveConfiguration()
+    }
+
+    func setCategory(_ id: String, enabled: Bool) {
+        guard !restrictionInEffect else { return }
+        if enabled { configuration.categories.insert(id) }
+        else { configuration.categories.remove(id) }
+        saveConfiguration()
+    }
+
+    func setBlockSystemBypassTools(_ enabled: Bool) {
+        guard !restrictionInEffect else { return }
+        configuration.blockSystemBypassTools = enabled
+        saveConfiguration()
+    }
+
+    func setWebsiteBlockingEnabled(_ enabled: Bool) {
+        guard !restrictionInEffect else { return }
+        configuration.websiteBlockingEnabled = enabled
+        if !enabled { automationDeniedBrowsers = [] }
+        saveConfiguration()
+    }
+
+    func setShowShieldOverlay(_ enabled: Bool) {
+        configuration.showShieldOverlay = enabled
+        saveConfiguration()
+    }
+
+    func toggleApplication(_ app: DiscoveredMacApp, allowed: Bool) {
+        guard !restrictionInEffect else { return }
+        let target = MacFocusTarget(id: app.id, name: app.name, bundlePath: app.bundleURL.path)
+        if allowed {
+            if configuration.allowed.contains(where: { $0.id == target.id }) {
+                configuration.allowed.removeAll { $0.id == target.id }
+            } else {
+                configuration.allowed.append(target)
+                configuration.blocked.removeAll { $0.id == target.id }
+            }
+        } else {
+            if configuration.blocked.contains(where: { $0.id == target.id }) {
+                configuration.blocked.removeAll { $0.id == target.id }
+            } else {
+                configuration.blocked.append(target)
+                configuration.allowed.removeAll { $0.id == target.id }
+            }
+        }
+        saveConfiguration()
+    }
+
+    func chooseApplicationsViaFinder(allowed: Bool) {
+        guard !restrictionInEffect else { return }
+        let panel = NSOpenPanel()
+        panel.title = allowed ? "选择始终允许的 Mac 应用" : "选择学习时屏蔽的 Mac 应用"
+        panel.prompt = "加入名单"
+        panel.directoryURL = URL(filePath: "/Applications", directoryHint: .isDirectory)
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.treatsFilePackagesAsDirectories = false
+        panel.begin { [weak self] response in
+            guard response == .OK else { return }
+            self?.addApplications(at: panel.urls, allowed: allowed)
+        }
+    }
+
+    func removeApplication(_ target: MacFocusTarget, allowed: Bool) {
+        guard !restrictionInEffect else { return }
+        if allowed { configuration.allowed.removeAll { $0.id == target.id } }
+        else { configuration.blocked.removeAll { $0.id == target.id } }
+        saveConfiguration()
+    }
+
+    func addWebsiteDomain(_ rawInput: String) -> Bool {
+        guard !restrictionInEffect else { return false }
+        let entries = rawInput
+            .components(separatedBy: CharacterSet(charactersIn: ",，\n "))
+            .compactMap(MacDomainMatcher.normalize)
+        guard !entries.isEmpty else {
+            selectionMessage = "请输入有效域名，例如 bilibili.com 或 youtube.com。"
+            return false
+        }
+        var changed = false
+        for domain in entries where !configuration.blockedDomains.contains(domain) {
+            configuration.blockedDomains.append(domain)
+            changed = true
+        }
+        if changed {
+            configuration.blockedDomains.sort()
+            saveConfiguration()
+        }
+        selectionMessage = nil
+        return true
+    }
+
+    func applyWebsitePreset(_ preset: MacWebsitePreset) {
+        guard !restrictionInEffect else { return }
+        var changed = false
+        for domain in preset.domains where !configuration.blockedDomains.contains(domain) {
+            configuration.blockedDomains.append(domain)
+            changed = true
+        }
+        if changed {
+            configuration.blockedDomains.sort()
+            configuration.websiteBlockingEnabled = true
+            saveConfiguration()
+        }
+    }
+
+    func removeWebsiteDomain(_ domain: String) {
+        guard !restrictionInEffect else { return }
+        configuration.blockedDomains.removeAll { $0 == domain }
+        saveConfiguration()
+    }
+
+    func clearWebsiteDomains() {
+        guard !restrictionInEffect else { return }
+        configuration.blockedDomains.removeAll()
+        saveConfiguration()
+    }
+
+    // MARK: - System Integration & Test Mode
+
+    func rescanInstalledApps() async {
+        guard !isScanningApps else { return }
+        isScanningApps = true
+        defer { isScanningApps = false }
+        let excluded: Set<String> = [
+            MacRestrictionExchange.originalBundleIdentifier,
+            MacRestrictionExchange.serviceBundleIdentifier
+        ]
+        installedApps = await InstalledAppScanner.scan(excludingIdentifiers: excluded)
+    }
+
+    func setLoginItemEnabled(_ enabled: Bool) {
+        guard !isLockedByActiveSession else { return }
+        do {
+            try LoginItemManager.setEnabled(enabled)
+            systemMessage = nil
+        } catch {
+            systemMessage = "更新登录启动项失败：\(error.localizedDescription)"
+        }
+        refreshSystemServiceStates()
+    }
+
+    func setWatchdogInstalled(_ enabled: Bool) {
+        guard !isLockedByActiveSession else { return }
+        do {
+            if enabled {
+                try WatchdogLaunchAgent.installCurrentBundle()
+                systemMessage = "已开启防强退守护：严格时段内被强行结束时将自动拉起。"
+            } else {
+                try WatchdogLaunchAgent.uninstall()
+                systemMessage = "已关闭防强退守护。"
+            }
+        } catch {
+            systemMessage = "更新守护服务失败：\(error.localizedDescription)"
+        }
+        refreshSystemServiceStates()
+    }
+
+    func refreshSystemServiceStates() {
+        loginItemEnabled = LoginItemManager.isEnabled
+        loginItemStatus = LoginItemManager.statusDescription
+        watchdogInstalled = WatchdogLaunchAgent.isInstalled
+    }
+
+    func startQuickTest() {
+        guard !restrictionInEffect else { return }
+        guard configuration.policy.isConfigured else {
+            systemMessage = "请先配置要屏蔽的应用或网站规则。"
+            return
+        }
+        quickTestEndsAt = Date().addingTimeInterval(15)
+        systemMessage = nil
+        refresh()
+    }
+
+    func stopQuickTest() {
+        quickTestEndsAt = nil
+        shieldOverlay.dismiss()
+        refresh()
+    }
+
+    func clearRecentEvents() {
+        recentEvents.removeAll()
+    }
+
+    func openRulvoApp() {
+        if let running = workspace.runningApplications.first(where: {
+            $0.bundleIdentifier?.lowercased() == MacRestrictionExchange.originalBundleIdentifier
+        }) {
+            running.unhide()
+            running.activate(options: [.activateAllWindows])
+            return
+        }
+        if let appURL = workspace.urlForApplication(withBundleIdentifier: MacRestrictionExchange.originalBundleIdentifier) {
+            workspace.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
+        } else {
+            systemMessage = "未检测到已安装的格律 App，请先打开格律（iPad 版）。"
+        }
+    }
+
+    func openAutomationPrivacySettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") else { return }
+        workspace.open(url)
+    }
+
+    func icon(for target: MacFocusTarget) -> NSImage {
+        if let path = target.bundlePath, FileManager.default.fileExists(atPath: path) {
+            return workspace.icon(forFile: path)
+        }
+        if let url = workspace.urlForApplication(withBundleIdentifier: target.id) {
+            return workspace.icon(forFile: url.path)
+        }
+        return NSImage(systemSymbolName: "app.fill", accessibilityDescription: target.name) ?? NSImage()
+    }
+
+    func icon(for app: DiscoveredMacApp) -> NSImage {
+        workspace.icon(forFile: app.bundleURL.path)
+    }
+
+    // MARK: - Private Setup
+
+    private func loadConfiguration() {
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: Self.configurationKey),
+           let stored = try? JSONDecoder().decode(Configuration.self, from: data) {
+            configuration = stored
+        } else if let data = defaults.data(forKey: "rulvo.mac.restriction.targets.v1"),
+                  let stored = try? JSONDecoder().decode([MacFocusTarget].self, from: data) {
+            configuration.scope = .selectedApplications
+            configuration.blocked = stored.filter { Self.canSelect($0.id) }
+        }
+    }
+
+    private func setupObservers() {
+        let center = workspace.notificationCenter
+        let workspaceNotifications: [Notification.Name] = [
+            NSWorkspace.didLaunchApplicationNotification,
+            NSWorkspace.didActivateApplicationNotification,
+            NSWorkspace.didUnhideApplicationNotification,
+            NSWorkspace.activeSpaceDidChangeNotification,
+            NSWorkspace.didWakeNotification
+        ]
+        observers = workspaceNotifications.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+        }
+        observers.append(NotificationCenter.default.addObserver(
+            forName: .rulvoMacExchangeDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        })
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.publishDisconnected() }
+        })
+
+        let darwinCenter = CFNotificationCenterGetDarwinNotifyCenter()
+        CFNotificationCenterAddObserver(
+            darwinCenter,
+            nil,
+            darwinChangeCallback,
+            MacRestrictionExchange.darwinNotificationName as CFString,
+            nil,
+            .deliverImmediately
+        )
+    }
+
+    private func startDirectoryWatcher() {
+        guard let directory = exchange?.directory else { return }
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let fd = open(directory.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        directoryFileDescriptor = fd
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .delete, .extend],
+            queue: .main
+        )
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+        source.setCancelHandler {
+            close(fd)
+        }
+        source.resume()
+        directoryWatcher = source
+    }
+
+    private func startTimer() {
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+        timer.tolerance = 0.08
+        RunLoop.main.add(timer, forMode: .common)
+        refreshTimer = timer
+    }
+
+    private static func canSelect(_ identifier: String) -> Bool {
+        let normalized = identifier.lowercased()
+        return normalized != MacRestrictionExchange.originalBundleIdentifier
+            && MacFocusRules.canSelect(normalized, owner: MacRestrictionExchange.serviceBundleIdentifier)
+    }
+
+    private func addApplications(at urls: [URL], allowed: Bool) {
+        guard !restrictionInEffect else { return }
+        var added = allowed ? configuration.allowed : configuration.blocked
+        var rejected = false
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            guard let app = InstalledAppScanner.inspectAppBundle(
+                at: url,
+                excluding: [
+                    MacRestrictionExchange.originalBundleIdentifier,
+                    MacRestrictionExchange.serviceBundleIdentifier
+                ]
+            ) else {
+                rejected = true
+                continue
+            }
+            if !added.contains(where: { $0.id == app.id }) {
+                added.append(MacFocusTarget(id: app.id, name: app.name, bundlePath: app.bundleURL.path))
+            }
+            if allowed {
+                configuration.blocked.removeAll { $0.id == app.id }
+            } else {
+                configuration.allowed.removeAll { $0.id == app.id }
+            }
+        }
+        if allowed { configuration.allowed = added }
+        else { configuration.blocked = added }
+        saveConfiguration()
+        selectionMessage = rejected ? "部分项目无法加入（系统核心组件或后台进程除外）。" : nil
+    }
+
+    private func saveConfiguration() {
+        guard let data = try? JSONEncoder().encode(configuration) else { return }
+        UserDefaults.standard.set(data, forKey: Self.configurationKey)
+        lastHeartbeat = nil
+        refresh()
+    }
+
+    private func publishDisconnected() {
+        try? exchange?.publishServiceStatus(.init(
+            instanceID: instanceID,
+            updatedAt: .distantPast,
+            configured: false,
+            version: Self.companionVersion
+        ))
+    }
+
+    // MARK: - Core Enforcement Loop
+
+    func refresh() {
+        let current = Date()
+        now = current
+        if let testEnd = quickTestEndsAt, current >= testEnd {
+            quickTestEndsAt = nil
+        }
+
+        let policy = configuration.policy
+        publishHeartbeatIfNeeded(now: current, policy: policy)
+
+        let schedule = exchange?.schedule()
+        let syncedWindow = connected ? schedule?.activeWindow(at: current) : nil
+        activeWindow = syncedWindow
+        nextWindow = connected ? schedule?.nextWindow(after: current) : nil
+
+        let applies = policy.isConfigured && (syncedWindow != nil || isQuickTestActive)
+        if restrictionInEffect != applies {
+            restrictionInEffect = applies
+            if !applies {
+                pendingTerminations.removeAll()
+                lastHideAttempts.removeAll()
+                shieldOverlay.dismiss()
+            }
+        }
+
+        guard applies else { return }
+
+        enforceApplications(policy: policy, now: current)
+        enforceWebsitesIfNeeded(policy: policy, now: current)
+    }
+
+    private func publishHeartbeatIfNeeded(now current: Date, policy: MacApplicationRestrictionPolicy) {
+        guard let exchange else {
+            connected = false
+            return
+        }
+        guard lastHeartbeat.map({ current.timeIntervalSince($0) >= 3 || $0 > current }) != false else {
+            return
+        }
+        let status = MacRestrictionExchange.ServiceStatus(
+            instanceID: instanceID,
+            updatedAt: current,
+            configured: policy.isConfigured,
+            scopeTitle: configuration.scope.shortTitle,
+            blockedCount: configuration.blocked.count,
+            allowedCount: configuration.allowed.count,
+            websiteRuleCount: configuration.websiteBlockingEnabled ? configuration.blockedDomains.count : 0,
+            enforcementMode: configuration.enforcementMode.rawValue,
+            version: Self.companionVersion
+        )
+        do {
+            try exchange.publishServiceStatus(status)
+            connected = true
+        } catch {
+            connected = false
+        }
+        lastHeartbeat = current
+    }
+
+    private func enforceApplications(policy: MacApplicationRestrictionPolicy, now current: Date) {
+        let running = workspace.runningApplications
+        let activePIDs = Set(running.map(\.processIdentifier))
+        pendingTerminations = pendingTerminations.filter { activePIDs.contains($0.key) }
+        lastHideAttempts = lastHideAttempts.filter { activePIDs.contains($0.key) }
+
+        let frontmostPID = workspace.frontmostApplication?.processIdentifier
+
+        for app in running {
+            guard app.activationPolicy == .regular,
+                  !app.isTerminated,
+                  let identifier = app.bundleIdentifier?.lowercased(),
+                  identifier != MacRestrictionExchange.originalBundleIdentifier,
+                  identifier != MacRestrictionExchange.serviceBundleIdentifier,
+                  !MacFocusRules.essential.contains(identifier) else {
+                continue
+            }
+
+            let category = applicationCategory(for: app, identifier: identifier, policy: policy)
+            guard policy.blocks(identifier, category: category) else { continue }
+
+            let pid = app.processIdentifier
+            let appName = app.localizedName ?? identifier
+            let isFrontmost = (pid == frontmostPID)
+
+            switch configuration.enforcementMode {
+            case .forceTerminate:
+                let terminated = app.forceTerminate()
+                if !terminated { _ = app.hide() }
+                recordAndNotifyBlock(
+                    name: appName,
+                    detail: "已强力结束",
+                    icon: app.icon,
+                    isWebsite: false,
+                    showOverlay: isFrontmost || !app.isHidden
+                )
+
+            case .terminate:
+                if let firstRequested = pendingTerminations[pid] {
+                    if !app.isHidden { _ = app.hide() }
+                    if current.timeIntervalSince(firstRequested) >= 1.8 {
+                        _ = app.forceTerminate()
+                        pendingTerminations.removeValue(forKey: pid)
+                        recordAndNotifyBlock(
+                            name: appName,
+                            detail: "未响应关闭，已强力结束",
+                            icon: app.icon,
+                            isWebsite: false,
+                            showOverlay: true
+                        )
+                    }
+                } else {
+                    pendingTerminations[pid] = current
+                    let sent = app.terminate()
+                    _ = app.hide()
+                    if !sent {
+                        _ = app.forceTerminate()
+                        pendingTerminations.removeValue(forKey: pid)
+                    }
+                    recordAndNotifyBlock(
+                        name: appName,
+                        detail: sent ? "已自动关闭" : "已结束进程",
+                        icon: app.icon,
+                        isWebsite: false,
+                        showOverlay: isFrontmost || !app.isHidden
+                    )
+                }
+
+            case .hide:
+                guard !app.isHidden else { continue }
+                if let last = lastHideAttempts[pid], current.timeIntervalSince(last) < 0.4 {
+                    continue
+                }
+                lastHideAttempts[pid] = current
+                _ = app.hide()
+                recordAndNotifyBlock(
+                    name: appName,
+                    detail: "已隐藏窗口",
+                    icon: app.icon,
+                    isWebsite: false,
+                    showOverlay: isFrontmost
+                )
+            }
+        }
+    }
+
+    private func enforceWebsitesIfNeeded(policy: MacApplicationRestrictionPolicy, now current: Date) {
+        guard policy.isWebsiteBlockingConfigured else { return }
+        guard !isCheckingBrowsers else { return }
+        if let lastBrowserCheckAt, current.timeIntervalSince(lastBrowserCheckAt) < 1.0 {
+            return
+        }
+        let runningBrowserIDs = Set(
+            workspace.runningApplications.compactMap { $0.bundleIdentifier?.lowercased() }
+        )
+        let hasSupportedBrowser = SupportedMacBrowser.allCases.contains {
+            runningBrowserIDs.contains($0.rawValue)
+        }
+        guard hasSupportedBrowser else { return }
+
+        lastBrowserCheckAt = current
+        isCheckingBrowsers = true
+        Task { [weak self] in
+            let report = await BrowserTabBlocker.enforce(policy: policy, runningBrowserIDs: runningBrowserIDs)
+            guard let self else { return }
+            self.isCheckingBrowsers = false
+            self.automationDeniedBrowsers = report.automationPermissionDeniedBrowsers
+            guard self.restrictionInEffect else { return }
+            for hit in report.hits {
+                self.recordAndNotifyBlock(
+                    name: hit.matchedDomain,
+                    detail: "已关闭 \(hit.browserName) 标签页",
+                    icon: nil,
+                    isWebsite: true,
+                    showOverlay: true
+                )
+            }
+        }
+    }
+
+    private func recordAndNotifyBlock(
+        name: String,
+        detail: String,
+        icon: NSImage?,
+        isWebsite: Bool,
+        showOverlay: Bool
+    ) {
+        let current = Date()
+        if let latest = recentEvents.first,
+           latest.targetName == name,
+           latest.isWebsite == isWebsite,
+           current.timeIntervalSince(latest.timestamp) < 2.0 {
+            // Avoid flooding the log with duplicate entries from rapid retry ticks.
+        } else {
+            recentEvents.insert(
+                MacBlockEvent(timestamp: current, targetName: name, detail: detail, isWebsite: isWebsite),
+                at: 0
+            )
+            if recentEvents.count > 30 {
+                recentEvents.removeLast(recentEvents.count - 30)
+            }
+        }
+
+        guard showOverlay && configuration.showShieldOverlay else { return }
+        shieldOverlay.show(
+            ShieldNoticeContent(
+                targetName: name,
+                subtitle: activeSessionTitle,
+                remainingText: remainingCountdownText,
+                icon: icon,
+                isWebsite: isWebsite,
+                enforcementText: detail
+            ),
+            onReturnToRulvo: { [weak self] in
+                self?.openRulvoApp()
+            }
+        )
+    }
+
+    private func applicationCategory(
+        for application: NSRunningApplication,
+        identifier: String,
+        policy: MacApplicationRestrictionPolicy
+    ) -> String? {
+        guard policy.scope == .selectedCategories else { return nil }
+        if let cached = categoryCache[identifier] {
+            return cached.isEmpty ? nil : cached
+        }
+        let raw = application.bundleURL
+            .flatMap { Bundle(url: $0)?.object(forInfoDictionaryKey: "LSApplicationCategoryType") as? String }
+        categoryCache[identifier] = raw ?? ""
+        return raw
+    }
+}

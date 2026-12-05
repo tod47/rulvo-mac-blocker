@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>CFBundleURLName</key>
+            <string>com.hengshuimode.simulator.mac.restrictions</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>rulvo-mac-restrictions</string>
+            </array>
+        </dict>
+    </array>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>格律应用屏蔽需要控制受支持的浏览器，以便在严格专注时段自动关闭黑名单网站的标签页。</string>
+</dict>
+</plist>
