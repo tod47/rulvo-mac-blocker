@@ -76,4 +76,20 @@ final class RulvoMacCoreTests: XCTestCase {
         let keepAlive = try XCTUnwrap(plist["KeepAlive"] as? [String: Bool])
         XCTAssertEqual(keepAlive["SuccessfulExit"], false)
     }
+
+    func testAntiDeleteImmutableLockAndUnlock() throws {
+        let tempFile = FileManager.default.temporaryDirectory.appendingPathComponent("rulvo-lock-test-\(UUID().uuidString).txt")
+        try "locked".write(to: tempFile, atomically: true, encoding: .utf8)
+        defer {
+            try? AppDeleteProtection.setImmutable(false, at: tempFile)
+            try? FileManager.default.removeItem(at: tempFile)
+        }
+        try AppDeleteProtection.setImmutable(true, at: tempFile)
+        XCTAssertTrue(AppDeleteProtection.isImmutable(at: tempFile))
+        XCTAssertThrowsError(try FileManager.default.removeItem(at: tempFile))
+
+        try AppDeleteProtection.setImmutable(false, at: tempFile)
+        XCTAssertFalse(AppDeleteProtection.isImmutable(at: tempFile))
+        XCTAssertNoThrow(try FileManager.default.removeItem(at: tempFile))
+    }
 }

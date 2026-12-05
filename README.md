@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="Resources/AppIcon-mac-1024.png" width="120" height="120" alt="格律 Mac 应用屏蔽伴侣图标" />
+</p>
+
 # 格律 · Mac 应用屏蔽伴侣（Rulvo Mac Blocker）
 
 面向 Apple Silicon Mac 上运行「格律（Rulvo）」iPad 版的**开源原生 macOS 应用与网站屏蔽伴侣**。
@@ -19,11 +23,13 @@
 - **内置应用扫描与真实图标选择器**：自动扫描 `/Applications`、`~/Applications`、`/System/Applications` 与当前运行中应用，支持搜索勾选，并内置 50+ 常见非商店软件（微信、QQ、Steam、Discord、B站、Spotify 等）的分类兜底。
 - **浏览器分网站屏蔽（可选）**：支持 Safari、Google Chrome、Microsoft Edge、Arc、Brave、Vivaldi。学习时可继续使用浏览器查资料，同时自动关闭黑名单娱乐网站标签页（内置视频/社交/游戏/购物快捷预设包）。
 - **原生 Shield 阻断提示窗**：拦截应用或网站时在屏幕中央弹出毛玻璃提示卡片，显示被拦目标、当前学习阶段与剩余倒计时，支持一键返回格律。
-- **自启动与防绕过守护**：
+- **后台常驻与防删防退守护**：
+  - 关闭窗口后始终作为后台菜单栏服务运行，不会退出；
   - 支持登录 Mac 自动启动（`SMAppService.mainApp`）；
   - 屏蔽时段内禁用菜单栏退出及 `Cmd+Q`；
-  - 可选开启 **LaunchAgent 防强退守护**（严格时段被活动监视器强杀后 ~2 秒自动拉起）；
-  - 可选在严格时段同时拦截「活动监视器」与常见终端工具。
+  - 可选开启 **LaunchAgent 后台防强退守护**（严格时段被活动监视器强杀后 ~2 秒自动拉起继续拦截）；
+  - 默认开启 **严格时段防删除锁（`UF_IMMUTABLE`）**：进入严格时段自动锁定 `RulvoMac.app` 与守护配置，访达无法拖进废纸篓或改名，普通删除命令会被拒绝；屏蔽结束自动解锁，绝不影响正常更新和卸载；
+  - 可选在严格时段同时拦截「活动监视器」与常见终端工具（Terminal / iTerm2 / Warp / Ghostty）。
 - **15 秒规则快速测试**：无需等待上课时间，安装后即可一键验证规则是否生效。
 
 ---

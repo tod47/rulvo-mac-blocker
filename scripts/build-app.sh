@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-1.0.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-20261205}"
+VERSION="${VERSION:-1.1.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-20261206}"
 SIGN_IDENTITY="${DEVELOPER_ID_IDENTITY:--}"
 OUT_DIR="${ROOT_DIR}/build"
 APP_BUNDLE="${OUT_DIR}/RulvoMac.app"
@@ -23,8 +23,8 @@ mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/RulvoMac"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/RulvoMac"
 
-if [[ -f "${ROOT_DIR}/Resources/AppIcon-1024.png" ]]; then
-  cp "${ROOT_DIR}/Resources/AppIcon-1024.png" "${APP_BUNDLE}/Contents/Resources/AppIcon-1024.png"
+if [[ -f "${ROOT_DIR}/Resources/RulvoMac.icns" ]]; then
+  cp "${ROOT_DIR}/Resources/RulvoMac.icns" "${APP_BUNDLE}/Contents/Resources/RulvoMac.icns"
 fi
 
 cat > "${APP_BUNDLE}/Contents/Info.plist" <<PLIST
@@ -35,6 +35,7 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<PLIST
     <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
     <key>CFBundleDisplayName</key><string>格律应用屏蔽</string>
     <key>CFBundleExecutable</key><string>RulvoMac</string>
+    <key>CFBundleIconFile</key><string>RulvoMac</string>
     <key>CFBundleIdentifier</key><string>com.hengshuimode.simulator.mac</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>RulvoMac</string>

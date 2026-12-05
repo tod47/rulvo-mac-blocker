@@ -164,13 +164,16 @@ private struct RulvoMacDashboardView: View {
 
     private var headerBanner: some View {
         HStack(spacing: 12) {
-            ZStack {
+            ZStack(alignment: .bottomTrailing) {
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 44, height: 44)
                 Circle()
-                    .fill(statusColor.opacity(0.16))
-                    .frame(width: 40, height: 40)
-                Image(systemName: model.restrictionInEffect ? "lock.shield.fill" : "shield.lefthalf.filled")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(statusColor)
+                    .fill(statusColor)
+                    .frame(width: 12, height: 12)
+                    .overlay(Circle().strokeBorder(.background, lineWidth: 2))
+                    .offset(x: 2, y: 2)
             }
 
             VStack(alignment: .leading, spacing: 2) {
@@ -624,8 +627,26 @@ private struct RulvoMacDashboardView: View {
     private var protectionTab: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                GroupBox("自启动与防绕过守护") {
+                GroupBox("后台常驻与防删防退守护") {
                     VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("推荐防绕过组合")
+                                    .font(.callout.weight(.semibold))
+                                Text("关闭设置窗口后服务始终常驻顶部菜单栏；开启下方三项可防止强杀进程或直接拖进废纸篓删除。")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("一键开启守护", systemImage: "checkmark.shield") {
+                                model.enableRecommendedAntiBypassSuite()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(model.isLockedByActiveSession)
+                        }
+
+                        Divider()
+
                         Toggle("登录 Mac 时自动启动屏蔽服务", isOn: Binding(
                             get: { model.loginItemEnabled },
                             set: { model.setLoginItemEnabled($0) }
@@ -638,7 +659,7 @@ private struct RulvoMacDashboardView: View {
 
                         Divider()
 
-                        Toggle("开启防强退守护（LaunchAgent 自动重启）", isOn: Binding(
+                        Toggle("开启后台防强退守护（LaunchAgent 自动重启）", isOn: Binding(
                             get: { model.watchdogInstalled },
                             set: { model.setWatchdogInstalled($0) }
                         ))
@@ -650,13 +671,36 @@ private struct RulvoMacDashboardView: View {
 
                         Divider()
 
+                        HStack {
+                            Toggle("严格时段防删除锁（锁定应用与守护文件）", isOn: Binding(
+                                get: { model.configuration.antiDeleteProtectionEnabled },
+                                set: { model.setAntiDeleteProtectionEnabled($0) }
+                            ))
+                            .disabled(model.isLockedByActiveSession)
+
+                            Spacer()
+
+                            Text(model.appBundleLocked ? "已上锁" : "待机中")
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill((model.appBundleLocked ? Color.orange : Color.secondary).opacity(0.15)))
+                                .foregroundStyle(model.appBundleLocked ? .orange : .secondary)
+                        }
+
+                        Text("进入严格屏蔽时段时自动为 RulvoMac.app 和守护配置加上 macOS 不可变标志（UF_IMMUTABLE），访达无法拖进废纸篓或改名，普通删除命令会被拒绝；屏蔽结束自动解锁，不影响正常更新和卸载。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+
+                        Divider()
+
                         Toggle("严格时段内同时拦截「活动监视器」与终端", isOn: Binding(
                             get: { model.configuration.blockSystemBypassTools },
                             set: { model.setBlockSystemBypassTools($0) }
                         ))
                         .disabled(model.restrictionInEffect)
 
-                        Text("硬核防自杀选项：开启后在学习时段无法打开活动监视器、Terminal、iTerm2、Warp 等终端工具。如果你学习时需要写代码/用终端，请保持关闭。")
+                        Text("硬核防自杀选项：开启后在学习时段无法打开活动监视器、Terminal、iTerm2、Warp 等终端工具。配合防删除锁与后台守护可大幅提升绕过门槛。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }

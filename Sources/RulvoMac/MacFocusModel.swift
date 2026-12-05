@@ -28,7 +28,7 @@ private let darwinChangeCallback: CFNotificationCallback = { _, _, _, _, _ in
 @MainActor
 @Observable
 final class MacFocusModel {
-    static let companionVersion = "1.0.0"
+    static let companionVersion = "1.1.0"
 
     struct Configuration: Codable, Equatable {
         var scope: MacRestrictionScope = .allApplications
@@ -37,6 +37,7 @@ final class MacFocusModel {
         var categories: Set<String> = []
         var enforcementMode: MacEnforcementMode = .terminate
         var blockSystemBypassTools: Bool = false
+        var antiDeleteProtectionEnabled: Bool = true
         var websiteBlockingEnabled: Bool = false
         var blockedDomains: [String] = []
         var showShieldOverlay: Bool = true
@@ -51,6 +52,7 @@ final class MacFocusModel {
             categories = try container.decodeIfPresent(Set<String>.self, forKey: .categories) ?? []
             enforcementMode = try container.decodeIfPresent(MacEnforcementMode.self, forKey: .enforcementMode) ?? .terminate
             blockSystemBypassTools = try container.decodeIfPresent(Bool.self, forKey: .blockSystemBypassTools) ?? false
+            antiDeleteProtectionEnabled = try container.decodeIfPresent(Bool.self, forKey: .antiDeleteProtectionEnabled) ?? true
             websiteBlockingEnabled = try container.decodeIfPresent(Bool.self, forKey: .websiteBlockingEnabled) ?? false
             blockedDomains = try container.decodeIfPresent([String].self, forKey: .blockedDomains) ?? []
             showShieldOverlay = try container.decodeIfPresent(Bool.self, forKey: .showShieldOverlay) ?? true
@@ -84,6 +86,7 @@ final class MacFocusModel {
     private(set) var loginItemEnabled = LoginItemManager.isEnabled
     private(set) var loginItemStatus = LoginItemManager.statusDescription
     private(set) var watchdogInstalled = WatchdogLaunchAgent.isInstalled
+    private(set) var appBundleLocked = AppDeleteProtection.isImmutable(at: Bundle.main.bundleURL)
     private(set) var now = Date()
 
     var isQuickTestActive: Bool {
@@ -170,6 +173,31 @@ final class MacFocusModel {
         guard !restrictionInEffect else { return }
         configuration.blockSystemBypassTools = enabled
         saveConfiguration()
+    }
+
+    func setAntiDeleteProtectionEnabled(_ enabled: Bool) {
+        guard !isLockedByActiveSession else { return }
+        configuration.antiDeleteProtectionEnabled = enabled
+        if !enabled {
+            AppDeleteProtection.setProtectionActive(false)
+            appBundleLocked = AppDeleteProtection.isImmutable(at: Bundle.main.bundleURL)
+        }
+        saveConfiguration()
+    }
+
+    func enableRecommendedAntiBypassSuite() {
+        guard !isLockedByActiveSession else { return }
+        var errors: [String] = []
+        do { try LoginItemManager.setEnabled(true) } catch { errors.append("登录自启：\(error.localizedDescription)") }
+        do { try WatchdogLaunchAgent.installCurrentBundle() } catch { errors.append("防强退守护：\(error.localizedDescription)") }
+        configuration.antiDeleteProtectionEnabled = true
+        saveConfiguration()
+        refreshSystemServiceStates()
+        if errors.isEmpty {
+            systemMessage = "已一键开启：登录自启 + 后台防强退守护 + 严格时段防删除锁。"
+        } else {
+            systemMessage = "部分项需手动允许：" + errors.joined(separator: "；")
+        }
     }
 
     func setWebsiteBlockingEnabled(_ enabled: Bool) {
@@ -320,6 +348,7 @@ final class MacFocusModel {
         loginItemEnabled = LoginItemManager.isEnabled
         loginItemStatus = LoginItemManager.statusDescription
         watchdogInstalled = WatchdogLaunchAgent.isInstalled
+        appBundleLocked = AppDeleteProtection.isImmutable(at: Bundle.main.bundleURL)
     }
 
     func startQuickTest() {
@@ -503,6 +532,10 @@ final class MacFocusModel {
     }
 
     private func publishDisconnected() {
+        // Ensure clean termination outside strict sessions never leaves an immutable lock behind.
+        if !isLockedByActiveSession {
+            AppDeleteProtection.setProtectionActive(false)
+        }
         try? exchange?.publishServiceStatus(.init(
             instanceID: instanceID,
             updatedAt: .distantPast,
@@ -529,6 +562,7 @@ final class MacFocusModel {
         nextWindow = connected ? schedule?.nextWindow(after: current) : nil
 
         let applies = policy.isConfigured && (syncedWindow != nil || isQuickTestActive)
+        let shouldLockFiles = configuration.antiDeleteProtectionEnabled && policy.isConfigured && (syncedWindow != nil)
         if restrictionInEffect != applies {
             restrictionInEffect = applies
             if !applies {
@@ -536,6 +570,10 @@ final class MacFocusModel {
                 lastHideAttempts.removeAll()
                 shieldOverlay.dismiss()
             }
+        }
+        if appBundleLocked != shouldLockFiles {
+            AppDeleteProtection.setProtectionActive(shouldLockFiles)
+            appBundleLocked = AppDeleteProtection.isImmutable(at: Bundle.main.bundleURL)
         }
 
         guard applies else { return }
