@@ -28,7 +28,7 @@ private let darwinChangeCallback: CFNotificationCallback = { _, _, _, _, _ in
 @MainActor
 @Observable
 final class MacFocusModel {
-    static let companionVersion = "1.2.0"
+    static let companionVersion = "1.2.1"
 
     struct Configuration: Codable, Equatable {
         var scope: MacRestrictionScope = .allApplications
@@ -39,6 +39,7 @@ final class MacFocusModel {
         var alarmPopupMode: MacAlarmPopupMode = .popupAndSound
         var blockSystemBypassTools: Bool = false
         var antiDeleteProtectionEnabled: Bool = true
+        var keepRulvoAliveDuringSession: Bool = true
         var websiteBlockingEnabled: Bool = false
         var blockedDomains: [String] = []
         var showShieldOverlay: Bool = true
@@ -55,6 +56,7 @@ final class MacFocusModel {
             alarmPopupMode = try container.decodeIfPresent(MacAlarmPopupMode.self, forKey: .alarmPopupMode) ?? .popupAndSound
             blockSystemBypassTools = try container.decodeIfPresent(Bool.self, forKey: .blockSystemBypassTools) ?? false
             antiDeleteProtectionEnabled = try container.decodeIfPresent(Bool.self, forKey: .antiDeleteProtectionEnabled) ?? true
+            keepRulvoAliveDuringSession = try container.decodeIfPresent(Bool.self, forKey: .keepRulvoAliveDuringSession) ?? true
             websiteBlockingEnabled = try container.decodeIfPresent(Bool.self, forKey: .websiteBlockingEnabled) ?? false
             blockedDomains = try container.decodeIfPresent([String].self, forKey: .blockedDomains) ?? []
             showShieldOverlay = try container.decodeIfPresent(Bool.self, forKey: .showShieldOverlay) ?? true
@@ -150,6 +152,17 @@ final class MacFocusModel {
     private var firedAlarmIDs: Set<String> = []
     private var lastObservedSyncedWindow: MacRestrictionExchange.Window?
     private var hasInitializedBoundaryObserver = false
+    private var lastObservedRulvoAppURL: URL?
+    private var lastRulvoRelaunchAt: Date?
+    private var consecutiveRulvoRelaunches = 0
+    private var isSystemPoweringOff = false
+    private var lastSelfHeartbeatWriteAt: Date?
+    private var cachedScheduleMtime: Date?
+    private var cachedSchedule: MacRestrictionExchange.Schedule?
+    private var cachedThemeMtime: Date?
+    private var cachedAlarmsMtime: Date?
+    private var cachedAlarmSchedule: MacRestrictionExchange.AlarmSchedule?
+    private var lastObservedSecond: Int64 = 0
 
     @ObservationIgnored private var refreshTimer: Timer?
     @ObservationIgnored private var observers: [any NSObjectProtocol] = []
@@ -203,16 +216,23 @@ final class MacFocusModel {
         saveConfiguration()
     }
 
+    func setKeepRulvoAliveDuringSession(_ enabled: Bool) {
+        guard !isLockedByActiveSession else { return }
+        configuration.keepRulvoAliveDuringSession = enabled
+        saveConfiguration()
+    }
+
     func enableRecommendedAntiBypassSuite() {
         guard !isLockedByActiveSession else { return }
         var errors: [String] = []
         do { try LoginItemManager.setEnabled(true) } catch { errors.append("登录自启：\(error.localizedDescription)") }
         do { try WatchdogLaunchAgent.installCurrentBundle() } catch { errors.append("防强退守护：\(error.localizedDescription)") }
         configuration.antiDeleteProtectionEnabled = true
+        configuration.keepRulvoAliveDuringSession = true
         saveConfiguration()
         refreshSystemServiceStates()
         if errors.isEmpty {
-            systemMessage = "已一键开启：登录自启 + 后台防强退守护 + 严格时段防删除锁。"
+            systemMessage = "已一键开启：登录自启 + 后台防强退守护 + 严格时段防删除锁 + 会话期防关闭格律。"
         } else {
             systemMessage = "部分项需手动允许：" + errors.joined(separator: "；")
         }
@@ -455,14 +475,102 @@ final class MacFocusModel {
         if let running = workspace.runningApplications.first(where: {
             $0.bundleIdentifier?.lowercased() == MacRestrictionExchange.originalBundleIdentifier
         }) {
+            if let url = running.bundleURL {
+                lastObservedRulvoAppURL = launchableRulvoURL(from: url)
+            }
             running.unhide()
             running.activate(options: [.activateAllWindows])
             return
         }
-        if let appURL = workspace.urlForApplication(withBundleIdentifier: MacRestrictionExchange.originalBundleIdentifier) {
-            workspace.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
+        if let targetURL = preferredRulvoLaunchURL() {
+            workspace.openApplication(at: targetURL, configuration: NSWorkspace.OpenConfiguration())
         } else {
             systemMessage = "未检测到已安装的格律 App，请先打开格律（iPad 版）。"
+        }
+    }
+
+    private func preferredRulvoLaunchURL() -> URL? {
+        if let observed = lastObservedRulvoAppURL,
+           FileManager.default.fileExists(atPath: observed.path) {
+            return observed
+        }
+        return workspace.urlForApplication(withBundleIdentifier: MacRestrictionExchange.originalBundleIdentifier)
+    }
+
+    private func launchableRulvoURL(from runningURL: URL) -> URL {
+        let parent = runningURL.deletingLastPathComponent()
+        if parent.lastPathComponent == "Wrapper" {
+            let outer = parent.deletingLastPathComponent()
+            if outer.pathExtension.lowercased() == "app",
+               FileManager.default.fileExists(atPath: outer.path) {
+                return outer
+            }
+        }
+        return runningURL
+    }
+
+    private func recordRunningRulvoLocationIfPresent() {
+        if let running = workspace.runningApplications.first(where: {
+            $0.bundleIdentifier?.lowercased() == MacRestrictionExchange.originalBundleIdentifier
+        }) {
+            if let url = running.bundleURL {
+                lastObservedRulvoAppURL = launchableRulvoURL(from: url)
+            }
+            consecutiveRulvoRelaunches = 0
+        }
+    }
+
+    private func handleWorkspaceAppTerminated(bundleIdentifier: String?, bundleURL: URL?) {
+        guard !isSystemPoweringOff else { return }
+        guard bundleIdentifier == MacRestrictionExchange.originalBundleIdentifier else {
+            return
+        }
+        if let bundleURL {
+            lastObservedRulvoAppURL = launchableRulvoURL(from: bundleURL)
+        }
+        guard configuration.keepRulvoAliveDuringSession else { return }
+
+        // Wait briefly so a legitimate return-to-Home exit can clear schedule.json first.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            self?.relaunchRulvoIfSessionStillLocked()
+        }
+    }
+
+    private func relaunchRulvoIfSessionStillLocked() {
+        guard !isSystemPoweringOff, configuration.keepRulvoAliveDuringSession else { return }
+        // Force fresh schedule read before deciding whether to relaunch.
+        cachedScheduleMtime = nil
+        refresh()
+        guard isLockedByActiveSession else { return }
+        let alreadyRunning = workspace.runningApplications.contains {
+            !$0.isTerminated && $0.bundleIdentifier?.lowercased() == MacRestrictionExchange.originalBundleIdentifier
+        }
+        guard !alreadyRunning else { return }
+
+        let current = Date()
+        if let last = lastRulvoRelaunchAt, current.timeIntervalSince(last) < 3.0 {
+            return
+        }
+        guard consecutiveRulvoRelaunches < 5 else { return }
+        guard let launchURL = preferredRulvoLaunchURL() else { return }
+
+        lastRulvoRelaunchAt = current
+        consecutiveRulvoRelaunches += 1
+        let openConfig = NSWorkspace.OpenConfiguration()
+        openConfig.activates = false
+        workspace.openApplication(at: launchURL, configuration: openConfig) { _, _ in }
+
+        recentEvents.insert(
+            MacBlockEvent(
+                timestamp: current,
+                targetName: "格律",
+                detail: "会话进行中禁止关闭，已自动重新拉起",
+                isWebsite: false
+            ),
+            at: 0
+        )
+        if recentEvents.count > 30 {
+            recentEvents.removeLast(recentEvents.count - 30)
         }
     }
 
@@ -513,10 +621,28 @@ final class MacFocusModel {
                 MainActor.assumeIsolated { self?.refresh() }
             }
         }
+        observers.append(center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let bundleID = app?.bundleIdentifier?.lowercased()
+            let bundleURL = app?.bundleURL
+            MainActor.assumeIsolated {
+                self?.handleWorkspaceAppTerminated(bundleIdentifier: bundleID, bundleURL: bundleURL)
+            }
+        })
+        observers.append(center.addObserver(
+            forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.isSystemPoweringOff = true }
+        })
         observers.append(NotificationCenter.default.addObserver(
             forName: .rulvoMacExchangeDidChange, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
+            MainActor.assumeIsolated {
+                self?.invalidateExchangeCaches()
+                self?.refresh()
+            }
         })
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
@@ -547,7 +673,15 @@ final class MacFocusModel {
             queue: .main
         )
         source.setEventHandler { [weak self] in
-            MainActor.assumeIsolated { self?.refresh() }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                // Ignore directory change events caused by our own heartbeat write to service.json.
+                if let lastWrite = self.lastSelfHeartbeatWriteAt,
+                   Date().timeIntervalSince(lastWrite) < 0.3 {
+                    return
+                }
+                self.refresh()
+            }
         }
         source.setCancelHandler {
             close(fd)
@@ -625,23 +759,62 @@ final class MacFocusModel {
 
     // MARK: - Core Enforcement Loop
 
+    private func invalidateExchangeCaches() {
+        cachedScheduleMtime = nil
+        cachedThemeMtime = nil
+        cachedAlarmsMtime = nil
+    }
+
+    private func fileMtime(named fileName: String) -> Date? {
+        guard let url = exchange?.directory.appendingPathComponent(fileName) else { return nil }
+        return (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
+    }
+
+    private func readCachedSchedule() -> MacRestrictionExchange.Schedule? {
+        guard let exchange else { return nil }
+        let mtime = fileMtime(named: "schedule.json")
+        if mtime != cachedScheduleMtime {
+            cachedScheduleMtime = mtime
+            cachedSchedule = mtime == nil ? nil : exchange.schedule()
+        }
+        return cachedSchedule
+    }
+
+    private func readCachedAlarmSchedule() -> MacRestrictionExchange.AlarmSchedule? {
+        guard let exchange else { return nil }
+        let mtime = fileMtime(named: "alarms.json")
+        if mtime != cachedAlarmsMtime {
+            cachedAlarmsMtime = mtime
+            cachedAlarmSchedule = mtime == nil ? nil : exchange.alarmSchedule()
+        }
+        return cachedAlarmSchedule
+    }
+
     func refresh() {
         let current = Date()
-        now = current
+        let second = Int64(floor(current.timeIntervalSinceReferenceDate))
+        if restrictionInEffect || isQuickTestActive || isInSessionBreak || second != lastObservedSecond {
+            lastObservedSecond = second
+            now = current
+        }
         if let testEnd = quickTestEndsAt, current >= testEnd {
             quickTestEndsAt = nil
         }
+
+        recordRunningRulvoLocationIfPresent()
 
         let policy = configuration.policy
         publishHeartbeatIfNeeded(now: current, policy: policy)
         syncThemeColorsFromExchange()
 
-        let schedule = exchange?.schedule()
+        let schedule = readCachedSchedule()
         let syncedWindow = connected ? schedule?.activeWindow(at: current) : nil
         let syncedSessionLocked = connected && schedule?.isConfigurationLocked(at: current) == true
-        activeWindow = syncedWindow
-        nextWindow = connected ? schedule?.nextWindow(after: current) : nil
-        sessionLockLabel = syncedSessionLocked ? schedule?.sessionLock?.label : nil
+        if activeWindow != syncedWindow { activeWindow = syncedWindow }
+        let upcomingWindow = connected ? schedule?.nextWindow(after: current) : nil
+        if nextWindow != upcomingWindow { nextWindow = upcomingWindow }
+        let lockLabel = syncedSessionLocked ? schedule?.sessionLock?.label : nil
+        if sessionLockLabel != lockLabel { sessionLockLabel = lockLabel }
 
         checkDueDesktopAlarms(now: current, syncedWindow: syncedWindow)
 
@@ -671,6 +844,9 @@ final class MacFocusModel {
     }
 
     private func syncThemeColorsFromExchange() {
+        let mtime = fileMtime(named: "theme.json")
+        guard mtime != cachedThemeMtime else { return }
+        cachedThemeMtime = mtime
         guard let theme = exchange?.themeColors() else { return }
         hasSyncedThemeFromApp = true
         if syncedThemeColors != theme {
@@ -680,9 +856,12 @@ final class MacFocusModel {
     }
 
     private func checkDueDesktopAlarms(now current: Date, syncedWindow: MacRestrictionExchange.Window?) {
-        let alarmSchedule = connected ? exchange?.alarmSchedule() : nil
+        let alarmSchedule = connected ? readCachedAlarmSchedule() : nil
         let allSyncedAlarms = alarmSchedule?.alarms ?? []
-        upcomingAlarms = allSyncedAlarms.filter { $0.fireDate > current }.sorted { $0.fireDate < $1.fireDate }
+        let filteredUpcoming = allSyncedAlarms.filter { $0.fireDate > current }.sorted { $0.fireDate < $1.fireDate }
+        if upcomingAlarms != filteredUpcoming {
+            upcomingAlarms = filteredUpcoming
+        }
 
         // Keep firedAlarmIDs bounded by discarding IDs no longer in the schedule.
         let knownIDs = Set(allSyncedAlarms.map(\.id))
@@ -768,6 +947,7 @@ final class MacFocusModel {
             version: Self.companionVersion
         )
         do {
+            lastSelfHeartbeatWriteAt = current
             try exchange.publishServiceStatus(status)
             connected = true
         } catch {

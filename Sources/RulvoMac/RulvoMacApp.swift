@@ -823,6 +823,18 @@ private struct RulvoMacDashboardView: View {
 
                         Divider()
 
+                        Toggle("会话进行中防止关闭格律 App（关闭后自动重新拉起）", isOn: Binding(
+                            get: { model.configuration.keepRulvoAliveDuringSession },
+                            set: { model.setKeepRulvoAliveDuringSession($0) }
+                        ))
+                        .disabled(model.isLockedByActiveSession)
+
+                        Text("开启后，只要严格会话尚未结束回到格律首页，若通过 Cmd+Q、关闭窗口或活动监视器杀掉格律进程，RulvoMac 会在约 1 秒内自动将其重新拉起以保持状态同步。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+
+                        Divider()
+
                         Toggle("严格时段内同时拦截「活动监视器」与终端", isOn: Binding(
                             get: { model.configuration.blockSystemBypassTools },
                             set: { model.setBlockSystemBypassTools($0) }
