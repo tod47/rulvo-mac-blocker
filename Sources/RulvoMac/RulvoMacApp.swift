@@ -54,6 +54,8 @@ struct RulvoMacApp: App {
     private var menuBarLabel: some View {
         if model.restrictionInEffect, let countdown = model.remainingCountdownText {
             Label(countdown, systemImage: "lock.shield.fill")
+        } else if model.isInSessionBreak {
+            Label("课间已锁", systemImage: "lock.shield")
         } else {
             Label("格律应用屏蔽", systemImage: model.restrictionInEffect ? "lock.shield.fill" : "shield")
         }
@@ -65,17 +67,19 @@ struct RulvoMacApp: App {
             .font(.headline)
         if let countdown = model.remainingCountdownText {
             Text("\(model.activeSessionTitle) · \(countdown)")
+        } else if model.isInSessionBreak, let next = model.nextWindow {
+            Text("下节屏蔽：\(next.start.formatted(date: .omitted, time: .shortened))")
         }
         Divider()
         Button("打开屏蔽设置", action: showSettings)
         Button("打开格律 App") { model.openRulvoApp() }
         if model.isQuickTestActive {
             Button("立即结束测试") { model.stopQuickTest() }
-        } else if !model.restrictionInEffect && model.configuration.policy.isConfigured {
+        } else if !model.configurationLocked && model.configuration.policy.isConfigured {
             Button("测试屏蔽 15 秒") { model.startQuickTest() }
         }
         Divider()
-        Button(model.isLockedByActiveSession ? "屏蔽时段内不可退出" : "退出屏蔽服务") {
+        Button(model.isLockedByActiveSession ? "会话进行中，返回格律首页前不可退出" : "退出屏蔽服务") {
             NSApp.terminate(nil)
         }
         .disabled(model.isLockedByActiveSession)
@@ -84,6 +88,7 @@ struct RulvoMacApp: App {
     private var menuBarStatusLine: String {
         if !model.connected { return "未连接到格律共享容器" }
         if model.restrictionInEffect { return "正在执行严格屏蔽" }
+        if model.isInSessionBreak { return "课间休息 · 规则与退出已锁定" }
         if !model.configuration.policy.isConfigured { return "尚未配置屏蔽规则" }
         return "已就绪 · 等待格律开始学习"
     }
@@ -201,6 +206,13 @@ private struct RulvoMacDashboardView: View {
                     .padding(.vertical, 5)
                     .background(Capsule().fill(Color.orange.opacity(0.16)))
                     .foregroundStyle(.orange)
+            } else if model.isInSessionBreak {
+                Text(model.nextWindow.map { "下节屏蔽 \($0.start.formatted(date: .omitted, time: .shortened))" } ?? "会话锁定中")
+                    .font(.callout.monospacedDigit().weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(Color.blue.opacity(0.15)))
+                    .foregroundStyle(.blue)
             }
 
             Button("打开格律") {
@@ -216,6 +228,7 @@ private struct RulvoMacDashboardView: View {
     private var statusColor: Color {
         if !model.connected { return .red }
         if model.restrictionInEffect { return .orange }
+        if model.isInSessionBreak { return .blue }
         if model.configuration.policy.isConfigured { return .green }
         return .secondary
     }
@@ -223,6 +236,7 @@ private struct RulvoMacDashboardView: View {
     private var headerSubtitle: String {
         if !model.connected { return "无法写入共享容器，请检查格律 App 是否已安装并允许访问共享数据。" }
         if model.restrictionInEffect { return "\(model.activeSessionTitle) · 配置已锁定" }
+        if model.isInSessionBreak { return "课间/非屏蔽阶段（会话进行中）· 规则已锁定，结束会话返回格律首页后方可修改" }
         if !model.configuration.policy.isConfigured { return "请先在「应用屏蔽」或「网站屏蔽」中设置规则" }
         return "已与格律建立连接 · 生效方式：\(model.configuration.enforcementMode.title)"
     }
@@ -272,7 +286,7 @@ private struct RulvoMacDashboardView: View {
                                     model.startQuickTest()
                                 }
                                 .buttonStyle(.borderedProminent)
-                                .disabled(model.restrictionInEffect || !model.configuration.policy.isConfigured)
+                                .disabled(model.configurationLocked || !model.configuration.policy.isConfigured)
                             }
 
                             Button("刷新应用列表", systemImage: "arrow.clockwise") {
@@ -363,7 +377,7 @@ private struct RulvoMacDashboardView: View {
                                 Text(scope.title).tag(scope)
                             }
                         }
-                        .disabled(model.restrictionInEffect)
+                        .disabled(model.configurationLocked)
 
                         Picker("拦截动作", selection: Binding(
                             get: { model.configuration.enforcementMode },
@@ -373,7 +387,7 @@ private struct RulvoMacDashboardView: View {
                                 Text(mode.title).tag(mode)
                             }
                         }
-                        .disabled(model.restrictionInEffect)
+                        .disabled(model.configurationLocked)
 
                         Text(model.configuration.enforcementMode.summary)
                             .font(.footnote)
@@ -409,7 +423,7 @@ private struct RulvoMacDashboardView: View {
                                         get: { model.configuration.categories.contains(category.id) },
                                         set: { model.setCategory(category.id, enabled: $0) }
                                     ))
-                                    .disabled(model.restrictionInEffect)
+                                    .disabled(model.configurationLocked)
                                 }
                             }
                             Text("已内置微信、QQ、Steam、Discord、B站、Spotify 等常见非商店软件分类映射；如需精确放行，可加入下方白名单。")
@@ -454,12 +468,12 @@ private struct RulvoMacDashboardView: View {
                     Button("从列表选择", systemImage: "plus.app") {
                         pickerSheet = AppPickerSheetState(allowed: allowed)
                     }
-                    .disabled(model.restrictionInEffect)
+                    .disabled(model.configurationLocked)
 
                     Button("访达添加…", systemImage: "folder") {
                         model.chooseApplicationsViaFinder(allowed: allowed)
                     }
-                    .disabled(model.restrictionInEffect)
+                    .disabled(model.configurationLocked)
                 }
 
                 if targets.isEmpty {
@@ -489,7 +503,7 @@ private struct RulvoMacDashboardView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 .buttonStyle(.borderless)
-                                .disabled(model.restrictionInEffect)
+                                .disabled(model.configurationLocked)
                                 .accessibilityLabel("移除 \(target.name)")
                             }
                             .padding(.vertical, 2)
@@ -512,7 +526,7 @@ private struct RulvoMacDashboardView: View {
                             get: { model.configuration.websiteBlockingEnabled },
                             set: { model.setWebsiteBlockingEnabled($0) }
                         ))
-                        .disabled(model.restrictionInEffect)
+                        .disabled(model.configurationLocked)
 
                         Text("支持 Safari、Google Chrome、Microsoft Edge、Arc、Brave、Vivaldi。允许继续用浏览器查学习资料，同时自动关闭娱乐/摸鱼网站的标签页。")
                             .font(.footnote)
@@ -545,7 +559,7 @@ private struct RulvoMacDashboardView: View {
                                 model.applyWebsitePreset(preset)
                             }
                             .buttonStyle(.bordered)
-                            .disabled(model.restrictionInEffect)
+                            .disabled(model.configurationLocked)
                         }
                         Spacer()
                     }
@@ -557,18 +571,18 @@ private struct RulvoMacDashboardView: View {
                         HStack(spacing: 8) {
                             TextField("输入域名或网址，如 bilibili.com, youtube.com", text: $newDomainInput)
                                 .textFieldStyle(.roundedBorder)
-                                .disabled(model.restrictionInEffect)
+                                .disabled(model.configurationLocked)
                                 .onSubmit(addDomain)
 
                             Button("添加", action: addDomain)
                                 .buttonStyle(.borderedProminent)
-                                .disabled(model.restrictionInEffect || newDomainInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                                .disabled(model.configurationLocked || newDomainInput.trimmingCharacters(in: .whitespaces).isEmpty)
 
                             if !model.configuration.blockedDomains.isEmpty {
                                 Button("清空", role: .destructive) {
                                     model.clearWebsiteDomains()
                                 }
-                                .disabled(model.restrictionInEffect)
+                                .disabled(model.configurationLocked)
                             }
                         }
 
@@ -601,7 +615,7 @@ private struct RulvoMacDashboardView: View {
                                                 .foregroundStyle(.secondary)
                                         }
                                         .buttonStyle(.borderless)
-                                        .disabled(model.restrictionInEffect)
+                                        .disabled(model.configurationLocked)
                                     }
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 5)
@@ -698,7 +712,7 @@ private struct RulvoMacDashboardView: View {
                             get: { model.configuration.blockSystemBypassTools },
                             set: { model.setBlockSystemBypassTools($0) }
                         ))
-                        .disabled(model.restrictionInEffect)
+                        .disabled(model.configurationLocked)
 
                         Text("硬核防自杀选项：开启后在学习时段无法打开活动监视器、Terminal、iTerm2、Warp 等终端工具。配合防删除锁与后台守护可大幅提升绕过门槛。")
                             .font(.footnote)
@@ -859,6 +873,9 @@ private struct InstalledAppPickerSheet: View {
             }
         }
         .frame(width: 520, height: 460)
+        .onChange(of: model.configurationLocked) { _, locked in
+            if locked { dismiss() }
+        }
         .task {
             if model.installedApps.isEmpty {
                 await model.rescanInstalledApps()

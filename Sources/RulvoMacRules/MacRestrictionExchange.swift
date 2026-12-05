@@ -32,8 +32,32 @@ struct MacRestrictionExchange: Sendable {
         var isReservation: Bool { id.hasPrefix("hengshui.reserved.") }
         var isExam: Bool { id.hasPrefix("hengshui.exam.") }
 
+        /// Extracts the YYYY-MM-DD date key for date-scoped reservation windows (`hengshui.reserved.<dateKey>.<id>`).
+        var reservationDateKey: String? {
+            let prefix = "hengshui.reserved."
+            guard id.hasPrefix(prefix) else { return nil }
+            let rest = id.dropFirst(prefix.count)
+            guard let dot = rest.firstIndex(of: ".") else { return nil }
+            let key = String(rest[..<dot])
+            return key.count == 10 ? key : nil
+        }
+
         func isActive(at date: Date) -> Bool {
             start <= date && date < end
+        }
+    }
+
+    /// Locks configuration & quit/delete controls for the entire active study session
+    /// (including breaks and non-blocking stages) until the user returns to the home screen.
+    struct SessionLock: Codable, Equatable, Sendable {
+        let locked: Bool
+        let expiresAt: Date?
+        let label: String?
+
+        func isActive(at date: Date) -> Bool {
+            guard locked else { return false }
+            if let expiresAt { return date < expiresAt }
+            return true
         }
     }
 
@@ -42,6 +66,7 @@ struct MacRestrictionExchange: Sendable {
     struct Schedule: Codable, Equatable, Sendable {
         var windows: [Window]
         var hardcoreDeadline: Date?
+        var sessionLock: SessionLock? = nil
 
         func isActive(at date: Date) -> Bool {
             activeWindow(at: date) != nil
@@ -49,14 +74,52 @@ struct MacRestrictionExchange: Sendable {
 
         func activeWindow(at date: Date) -> Window? {
             windows.first { window in
-                window.isActive(at: date)
-                    && (window.isReservation || window.isExam || hardcoreDeadline.map { date < $0 } != false)
+                window.isActive(at: date) && isWindowEffective(window, at: date)
             }
+        }
+
+        /// True whenever the user is inside a live study session (blocking stage OR break/non-blocking stage)
+        /// and has not returned to the home screen. Future-day reservations do not lock settings while idle on Home.
+        func isConfigurationLocked(at date: Date) -> Bool {
+            if activeWindow(at: date) != nil { return true }
+            if sessionLock?.isActive(at: date) == true {
+                if let hardcoreDeadline, date >= hardcoreDeadline {
+                    // Respect expired hardcore deadline for ordinary sessions unless an exam/reservation is still live.
+                    let hasExamOrReservation = windows.contains {
+                        ($0.isExam && $0.end > date) || ($0.isReservation && $0.isActive(at: date))
+                    }
+                    if !hasExamOrReservation { return false }
+                }
+                return true
+            }
+
+            // Backward-compatible break-lock inference for live ordinary/exam sessions:
+            // Returning to Home clears `hengshui.class.*` and `hengshui.exam.*` from `windows`,
+            // so any remaining un-expired non-reservation window indicates an in-progress session.
+            let hasLiveSessionWindow = windows.contains { window in
+                !window.isReservation
+                    && window.end > date
+                    && isWindowEffective(window, at: date)
+            }
+            if hasLiveSessionWindow { return true }
+
+            // For a reserved day that has already started, keep configuration locked across its breaks
+            // until that reserved day's final window finishes; future-day reservations remain unlocked while idle.
+            var boundsByDay: [String: (start: Date, end: Date)] = [:]
+            for window in windows where window.isReservation && window.end > window.start {
+                guard let key = window.reservationDateKey else { continue }
+                if let existing = boundsByDay[key] {
+                    boundsByDay[key] = (min(existing.start, window.start), max(existing.end, window.end))
+                } else {
+                    boundsByDay[key] = (window.start, window.end)
+                }
+            }
+            return boundsByDay.values.contains { $0.start <= date && date < $0.end }
         }
 
         func nextWindow(after date: Date) -> Window? {
             windows
-                .filter { $0.start > date && $0.end > $0.start }
+                .filter { $0.start > date && $0.end > $0.start && isWindowEffective($0, at: $0.start) }
                 .min { $0.start < $1.start }
         }
 
@@ -64,9 +127,16 @@ struct MacRestrictionExchange: Sendable {
             var updated = self
             if deadline == nil, let hardcoreDeadline, date >= hardcoreDeadline {
                 updated.windows.removeAll { !$0.isReservation && !$0.isExam }
+                if !updated.windows.contains(where: { !$0.isReservation }) {
+                    updated.sessionLock = nil
+                }
             }
             updated.hardcoreDeadline = deadline
             return updated
+        }
+
+        private func isWindowEffective(_ window: Window, at date: Date) -> Bool {
+            window.isReservation || window.isExam || hardcoreDeadline.map { date < $0 } != false
         }
     }
 

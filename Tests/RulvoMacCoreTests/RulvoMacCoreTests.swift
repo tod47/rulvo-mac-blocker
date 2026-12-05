@@ -60,13 +60,40 @@ final class RulvoMacCoreTests: XCTestCase {
         let schedule = MacRestrictionExchange.Schedule(
             windows: [
                 .init(id: "hengshui.class.1", start: now, end: now.addingTimeInterval(60), label: "作息屏蔽"),
-                .init(id: "hengshui.exam.1", start: now.addingTimeInterval(120), end: now.addingTimeInterval(180), label: "考试屏蔽")
+                .init(id: "hengshui.class.2", start: now.addingTimeInterval(120), end: now.addingTimeInterval(180), label: "作息屏蔽"),
+                .init(id: "hengshui.reserved.2026-12-09.1", start: now.addingTimeInterval(86400), end: now.addingTimeInterval(90000), label: "次日预约")
             ],
-            hardcoreDeadline: now.addingTimeInterval(30)
+            hardcoreDeadline: nil,
+            sessionLock: .init(locked: true, expiresAt: now.addingTimeInterval(240), label: "作息会话进行中")
         )
-        XCTAssertTrue(schedule.isActive(at: now))
-        XCTAssertFalse(schedule.isActive(at: now.addingTimeInterval(40)))
-        XCTAssertTrue(schedule.isActive(at: now.addingTimeInterval(150)))
+        // Class 1 active: both blocking and config lock are on
+        XCTAssertTrue(schedule.isActive(at: now.addingTimeInterval(10)))
+        XCTAssertTrue(schedule.isConfigurationLocked(at: now.addingTimeInterval(10)))
+        // Break between Class 1 and Class 2: apps are NOT blocked, but config stays LOCKED
+        XCTAssertFalse(schedule.isActive(at: now.addingTimeInterval(90)))
+        XCTAssertTrue(schedule.isConfigurationLocked(at: now.addingTimeInterval(90)))
+        // Trailing non-blocking stage before returning to Home: config still LOCKED via sessionLock
+        XCTAssertFalse(schedule.isActive(at: now.addingTimeInterval(210)))
+        XCTAssertTrue(schedule.isConfigurationLocked(at: now.addingTimeInterval(210)))
+        // After session ends and returns to Home (only future-day reservation remains): config UNLOCKED
+        let homeWithFutureReservation = MacRestrictionExchange.Schedule(
+            windows: [.init(id: "hengshui.reserved.2026-12-09.1", start: now.addingTimeInterval(86400), end: now.addingTimeInterval(90000))],
+            hardcoreDeadline: nil,
+            sessionLock: nil
+        )
+        XCTAssertFalse(homeWithFutureReservation.isActive(at: now))
+        XCTAssertFalse(homeWithFutureReservation.isConfigurationLocked(at: now))
+        // Legacy schedule (without sessionLock) STILL locks during break between two class windows
+        let legacyScheduleWithBreak = MacRestrictionExchange.Schedule(
+            windows: [
+                .init(id: "hengshui.class.1", start: now, end: now.addingTimeInterval(60)),
+                .init(id: "hengshui.class.2", start: now.addingTimeInterval(120), end: now.addingTimeInterval(180))
+            ],
+            hardcoreDeadline: nil,
+            sessionLock: nil
+        )
+        XCTAssertFalse(legacyScheduleWithBreak.isActive(at: now.addingTimeInterval(90)))
+        XCTAssertTrue(legacyScheduleWithBreak.isConfigurationLocked(at: now.addingTimeInterval(90)))
     }
 
     func testWatchdogPlistGeneration() throws {

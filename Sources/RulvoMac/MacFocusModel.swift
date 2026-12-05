@@ -28,7 +28,7 @@ private let darwinChangeCallback: CFNotificationCallback = { _, _, _, _, _ in
 @MainActor
 @Observable
 final class MacFocusModel {
-    static let companionVersion = "1.1.0"
+    static let companionVersion = "1.1.1"
 
     struct Configuration: Codable, Equatable {
         var scope: MacRestrictionScope = .allApplications
@@ -73,7 +73,11 @@ final class MacFocusModel {
 
     private(set) var configuration = Configuration()
     private(set) var connected = false
+    /// True only during active blocking stages (classes / study / exam / 15s test) when apps & websites are actively blocked.
     private(set) var restrictionInEffect = false
+    /// True throughout an entire active session (including breaks and non-blocking stages) until the user returns to Home.
+    private(set) var configurationLocked = false
+    private(set) var sessionLockLabel: String?
     private(set) var activeWindow: MacRestrictionExchange.Window?
     private(set) var nextWindow: MacRestrictionExchange.Window?
     private(set) var quickTestEndsAt: Date?
@@ -95,7 +99,11 @@ final class MacFocusModel {
     }
 
     var isLockedByActiveSession: Bool {
-        restrictionInEffect && !isQuickTestActive
+        configurationLocked && !isQuickTestActive
+    }
+
+    var isInSessionBreak: Bool {
+        isLockedByActiveSession && !restrictionInEffect
     }
 
     var exchangeDirectoryPath: String {
@@ -105,6 +113,7 @@ final class MacFocusModel {
     var activeSessionTitle: String {
         if isQuickTestActive { return "15 秒规则测试中" }
         if let label = activeWindow?.label, !label.isEmpty { return label }
+        if isInSessionBreak { return sessionLockLabel ?? "课间休息（会话进行中）" }
         return "严格模式屏蔽中"
     }
 
@@ -151,26 +160,26 @@ final class MacFocusModel {
     // MARK: - Configuration Mutations
 
     func setScope(_ scope: MacRestrictionScope) {
-        guard !restrictionInEffect else { return }
+        guard !configurationLocked else { return }
         configuration.scope = scope
         saveConfiguration()
     }
 
     func setEnforcementMode(_ mode: MacEnforcementMode) {
-        guard !restrictionInEffect else { return }
+        guard !configurationLocked else { return }
         configuration.enforcementMode = mode
         saveConfiguration()
     }
 
     func setCategory(_ id: String, enabled: Bool) {
-        guard !restrictionInEffect else { return }
+        guard !configurationLocked else { return }
         if enabled { configuration.categories.insert(id) }
         else { configuration.categories.remove(id) }
         saveConfiguration()
     }
 
     func setBlockSystemBypassTools(_ enabled: Bool) {
-        guard !restrictionInEffect else { return }
+        guard !configurationLocked else { return }
         configuration.blockSystemBypassTools = enabled
         saveConfiguration()
     }
@@ -201,7 +210,7 @@ final class MacFocusModel {
     }
 
     func setWebsiteBlockingEnabled(_ enabled: Bool) {
-        guard !restrictionInEffect else { return }
+        guard !configurationLocked else { return }
         configuration.websiteBlockingEnabled = enabled
         if !enabled { automationDeniedBrowsers = [] }
         saveConfiguration()
@@ -213,7 +222,7 @@ final class MacFocusModel {
     }
 
     func toggleApplication(_ app: DiscoveredMacApp, allowed: Bool) {
-        guard !restrictionInEffect else { return }
+        guard !configurationLocked else { return }
         let target = MacFocusTarget(id: app.id, name: app.name, bundlePath: app.bundleURL.path)
         if allowed {
             if configuration.allowed.contains(where: { $0.id == target.id }) {
@@ -234,7 +243,7 @@ final class MacFocusModel {
     }
 
     func chooseApplicationsViaFinder(allowed: Bool) {
-        guard !restrictionInEffect else { return }
+        guard !configurationLocked else { return }
         let panel = NSOpenPanel()
         panel.title = allowed ? "选择始终允许的 Mac 应用" : "选择学习时屏蔽的 Mac 应用"
         panel.prompt = "加入名单"
@@ -250,14 +259,14 @@ final class MacFocusModel {
     }
 
     func removeApplication(_ target: MacFocusTarget, allowed: Bool) {
-        guard !restrictionInEffect else { return }
+        guard !configurationLocked else { return }
         if allowed { configuration.allowed.removeAll { $0.id == target.id } }
         else { configuration.blocked.removeAll { $0.id == target.id } }
         saveConfiguration()
     }
 
     func addWebsiteDomain(_ rawInput: String) -> Bool {
-        guard !restrictionInEffect else { return false }
+        guard !configurationLocked else { return false }
         let entries = rawInput
             .components(separatedBy: CharacterSet(charactersIn: ",，\n "))
             .compactMap(MacDomainMatcher.normalize)
@@ -279,7 +288,7 @@ final class MacFocusModel {
     }
 
     func applyWebsitePreset(_ preset: MacWebsitePreset) {
-        guard !restrictionInEffect else { return }
+        guard !configurationLocked else { return }
         var changed = false
         for domain in preset.domains where !configuration.blockedDomains.contains(domain) {
             configuration.blockedDomains.append(domain)
@@ -293,13 +302,13 @@ final class MacFocusModel {
     }
 
     func removeWebsiteDomain(_ domain: String) {
-        guard !restrictionInEffect else { return }
+        guard !configurationLocked else { return }
         configuration.blockedDomains.removeAll { $0 == domain }
         saveConfiguration()
     }
 
     func clearWebsiteDomains() {
-        guard !restrictionInEffect else { return }
+        guard !configurationLocked else { return }
         configuration.blockedDomains.removeAll()
         saveConfiguration()
     }
@@ -352,7 +361,7 @@ final class MacFocusModel {
     }
 
     func startQuickTest() {
-        guard !restrictionInEffect else { return }
+        guard !configurationLocked else { return }
         guard configuration.policy.isConfigured else {
             systemMessage = "请先配置要屏蔽的应用或网站规则。"
             return
@@ -493,7 +502,7 @@ final class MacFocusModel {
     }
 
     private func addApplications(at urls: [URL], allowed: Bool) {
-        guard !restrictionInEffect else { return }
+        guard !configurationLocked else { return }
         var added = allowed ? configuration.allowed : configuration.blocked
         var rejected = false
         for url in urls {
@@ -558,11 +567,14 @@ final class MacFocusModel {
 
         let schedule = exchange?.schedule()
         let syncedWindow = connected ? schedule?.activeWindow(at: current) : nil
+        let syncedSessionLocked = connected && schedule?.isConfigurationLocked(at: current) == true
         activeWindow = syncedWindow
         nextWindow = connected ? schedule?.nextWindow(after: current) : nil
+        sessionLockLabel = syncedSessionLocked ? schedule?.sessionLock?.label : nil
 
         let applies = policy.isConfigured && (syncedWindow != nil || isQuickTestActive)
-        let shouldLockFiles = configuration.antiDeleteProtectionEnabled && policy.isConfigured && (syncedWindow != nil)
+        let configLocked = applies || (policy.isConfigured && syncedSessionLocked)
+        let shouldLockFiles = configuration.antiDeleteProtectionEnabled && policy.isConfigured && syncedSessionLocked
         if restrictionInEffect != applies {
             restrictionInEffect = applies
             if !applies {
@@ -570,6 +582,9 @@ final class MacFocusModel {
                 lastHideAttempts.removeAll()
                 shieldOverlay.dismiss()
             }
+        }
+        if configurationLocked != configLocked {
+            configurationLocked = configLocked
         }
         if appBundleLocked != shouldLockFiles {
             AppDeleteProtection.setProtectionActive(shouldLockFiles)
