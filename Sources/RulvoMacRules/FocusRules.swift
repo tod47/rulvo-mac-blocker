@@ -9,20 +9,20 @@ enum MacEnforcementMode: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .terminate: "自动关闭（推荐）"
-        case .forceTerminate: "硬核强退"
-        case .hide: "仅隐藏窗口"
+        case .terminate: "自动关闭"
+        case .forceTerminate: "立即强退"
+        case .hide: "仅隐藏"
         }
     }
 
     var summary: String {
         switch self {
         case .terminate:
-            "先礼貌退出应用以尽量保留文档，若未响应则自动隐藏并在短暂等待后强制结束。"
+            "先尝试关闭应用，无响应时自动强制结束。"
         case .forceTerminate:
-            "立即强制结束受限进程，不弹窗确认，视频和声音瞬间停止。"
+            "直接结束进程，音视频立即停止。"
         case .hide:
-            "仅将受限应用的窗口隐藏到后台，不会关闭应用进程。"
+            "仅将应用隐藏到后台，不退出进程。"
         }
     }
 }
@@ -36,20 +36,20 @@ enum MacAlarmPopupMode: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .popupAndSound: "右下角浮窗 + 响铃（推荐）"
-        case .popupOnly: "仅右下角浮窗（静音不响铃）"
-        case .off: "关闭桌面闹铃浮窗"
+        case .popupAndSound: "浮窗 + 响铃"
+        case .popupOnly: "仅浮窗（静音）"
+        case .off: "关闭"
         }
     }
 
     var summary: String {
         switch self {
         case .popupAndSound:
-            "到点在屏幕右下角弹出跟随格律主题色的闹铃卡片，并循环播放铃声（30 秒后自动停铃），滑动即可关闭。"
+            "到点在右下角弹出卡片并响铃，滑动即可关闭。"
         case .popupOnly:
-            "到点仅在屏幕右下角弹出主题色提醒卡片，不播放声音，适合图书馆或静音办公。"
+            "到点仅在右下角弹出提醒卡片，不播放声音。"
         case .off:
-            "不接管桌面闹铃，仍由 macOS 原生通知中心处理。"
+            "停用桌面浮窗，改由系统通知提醒。"
         }
     }
 }
@@ -106,9 +106,9 @@ enum MacRestrictionScope: String, Codable, CaseIterable, Identifiable, Sendable 
 
     var title: String {
         switch self {
-        case .allApplications: "全部普通应用（白名单除外）"
+        case .allApplications: "全部应用（白名单除外）"
         case .selectedApplications: "仅指定应用"
-        case .selectedCategories: "按应用分类"
+        case .selectedCategories: "按分类屏蔽"
         }
     }
 
@@ -116,7 +116,7 @@ enum MacRestrictionScope: String, Codable, CaseIterable, Identifiable, Sendable 
         switch self {
         case .allApplications: "全部应用"
         case .selectedApplications: "指定应用"
-        case .selectedCategories: "应用分类"
+        case .selectedCategories: "按分类"
         }
     }
 }

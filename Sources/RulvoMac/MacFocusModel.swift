@@ -28,7 +28,7 @@ private let darwinChangeCallback: CFNotificationCallback = { _, _, _, _, _ in
 @MainActor
 @Observable
 final class MacFocusModel {
-    static let companionVersion = "1.3.0"
+    static let companionVersion = "1.3.1"
 
     struct Configuration: Codable, Equatable {
         var scope: MacRestrictionScope = .allApplications
@@ -263,7 +263,7 @@ final class MacFocusModel {
         saveConfiguration()
         refreshSystemServiceStates()
         if errors.isEmpty {
-            systemMessage = "已一键开启：登录自启 + 后台防强退守护 + 严格时段防删除锁 + 会话期防关闭格律。"
+            systemMessage = "已开启全部推荐守护。"
         } else {
             systemMessage = "部分项需手动允许：" + errors.joined(separator: "；")
         }
@@ -465,7 +465,7 @@ final class MacFocusModel {
         do {
             if enabled {
                 try WatchdogLaunchAgent.installCurrentBundle()
-                systemMessage = "已开启防强退守护：严格时段内被强行结束时将自动拉起。"
+                systemMessage = "已开启防强退守护。"
             } else {
                 try WatchdogLaunchAgent.uninstall()
                 systemMessage = "已关闭防强退守护。"
@@ -518,7 +518,7 @@ final class MacFocusModel {
         if let targetURL = preferredRulvoLaunchURL() {
             workspace.openApplication(at: targetURL, configuration: NSWorkspace.OpenConfiguration())
         } else {
-            systemMessage = "未检测到已安装的格律 App，请先打开格律（iPad 版）。"
+            systemMessage = "未检测到格律 App，请先安装并打开格律。"
         }
     }
 
@@ -842,7 +842,7 @@ final class MacFocusModel {
         if allowed { configuration.allowed = added }
         else { configuration.blocked = added }
         saveConfiguration()
-        selectionMessage = rejected ? "部分项目无法加入（系统核心组件或后台进程除外）。" : nil
+        selectionMessage = rejected ? "系统核心组件无法加入列表。" : nil
     }
 
     private func saveConfiguration() {
