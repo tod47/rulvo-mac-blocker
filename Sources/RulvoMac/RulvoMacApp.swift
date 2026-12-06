@@ -73,6 +73,7 @@ struct RulvoMacApp: App {
         Divider()
         Button("打开屏蔽设置", action: showSettings)
         Button("打开格律 App") { model.openRulvoApp() }
+        Button(model.isRulvoHidden ? "显示格律窗口" : "隐藏格律到后台") { model.toggleRulvoVisibility() }
         Button("预览右下角闹铃浮窗") { model.previewAlarmPopup(kind: .rest) }
         if model.isQuickTestActive {
             Button("立即结束测试") { model.stopQuickTest() }
@@ -90,8 +91,9 @@ struct RulvoMacApp: App {
         if !model.connected { return "未连接到格律共享容器" }
         if model.restrictionInEffect { return "正在执行严格屏蔽" }
         if model.isInSessionBreak { return "课间休息 · 规则与退出已锁定" }
+        if !model.isRulvoAppRunning { return "格律未运行（已断开）" }
         if !model.configuration.policy.isConfigured { return "尚未配置屏蔽规则" }
-        return "已就绪 · 等待格律开始学习"
+        return "已连接 · 等待格律开始学习"
     }
 
     private func showSettings() {
@@ -237,6 +239,7 @@ private struct RulvoMacDashboardView: View {
         if !model.connected { return .red }
         if model.restrictionInEffect { return .orange }
         if model.isInSessionBreak { return .blue }
+        if !model.isRulvoAppRunning { return .secondary }
         if model.configuration.policy.isConfigured { return .green }
         return .secondary
     }
@@ -245,6 +248,7 @@ private struct RulvoMacDashboardView: View {
         if !model.connected { return "无法写入共享容器，请检查格律 App 是否已安装并允许访问共享数据。" }
         if model.restrictionInEffect { return "\(model.activeSessionTitle) · 配置已锁定" }
         if model.isInSessionBreak { return "课间/非屏蔽阶段（会话进行中）· 规则已锁定，结束会话返回格律首页后方可修改" }
+        if !model.isRulvoAppRunning { return "格律 App 未运行（已断开）· 打开格律后自动建立实时联动" }
         if !model.configuration.policy.isConfigured { return "请先在「应用屏蔽」或「网站屏蔽」中设置规则" }
         return "已与格律建立连接 · 生效方式：\(model.configuration.enforcementMode.title)"
     }
@@ -258,8 +262,12 @@ private struct RulvoMacDashboardView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         statusRow(
                             title: "格律联动状态",
-                            value: model.connected ? "已连接（实时监听）" : "未连接",
-                            color: model.connected ? .green : .red
+                            value: !model.connected
+                                ? "共享容器不可用"
+                                : (model.isRulvoAppRunning ? "已连接（格律运行中）" : "未连接（格律未运行）"),
+                            color: !model.connected
+                                ? .red
+                                : (model.isRulvoAppRunning ? .green : .secondary)
                         )
                         statusRow(
                             title: "应用屏蔽策略",

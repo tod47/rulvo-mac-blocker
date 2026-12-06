@@ -28,7 +28,7 @@ private let darwinChangeCallback: CFNotificationCallback = { _, _, _, _, _ in
 @MainActor
 @Observable
 final class MacFocusModel {
-    static let companionVersion = "1.2.1"
+    static let companionVersion = "1.2.2"
 
     struct Configuration: Codable, Equatable {
         var scope: MacRestrictionScope = .allApplications
@@ -76,7 +76,10 @@ final class MacFocusModel {
     }
 
     private(set) var configuration = Configuration()
+    /// True when the shared App Group directory is writable.
     private(set) var connected = false
+    /// True only while the Rulvo (`com.hengshuimode.simulator`) app process is currently running.
+    private(set) var isRulvoAppRunning = false
     /// True only during active blocking stages (classes / study / exam / 15s test) when apps & websites are actively blocked.
     private(set) var restrictionInEffect = false
     /// True throughout an entire active session (including breaks and non-blocking stages) until the user returns to Home.
@@ -154,7 +157,8 @@ final class MacFocusModel {
     private var hasInitializedBoundaryObserver = false
     private var lastObservedRulvoAppURL: URL?
     private var lastRulvoRelaunchAt: Date?
-    private var consecutiveRulvoRelaunches = 0
+    private var recentRulvoRelaunchTimestamps: [Date] = []
+    private var rulvoMissingSince: Date?
     private var isSystemPoweringOff = false
     private var lastSelfHeartbeatWriteAt: Date?
     private var cachedScheduleMtime: Date?
@@ -489,10 +493,44 @@ final class MacFocusModel {
         }
     }
 
+    func toggleRulvoVisibility() {
+        if let running = workspace.runningApplications.first(where: {
+            $0.bundleIdentifier?.lowercased() == MacRestrictionExchange.originalBundleIdentifier
+        }) {
+            if let url = running.bundleURL {
+                lastObservedRulvoAppURL = launchableRulvoURL(from: url)
+            }
+            if running.isHidden {
+                running.unhide()
+                running.activate(options: [.activateAllWindows])
+            } else {
+                running.hide()
+            }
+            return
+        }
+        openRulvoApp()
+    }
+
+    var isRulvoHidden: Bool {
+        workspace.runningApplications.first(where: {
+            $0.bundleIdentifier?.lowercased() == MacRestrictionExchange.originalBundleIdentifier
+        })?.isHidden ?? false
+    }
+
     private func preferredRulvoLaunchURL() -> URL? {
         if let observed = lastObservedRulvoAppURL,
            FileManager.default.fileExists(atPath: observed.path) {
             return observed
+        }
+        let homeApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)
+        let candidatePaths: [URL] = [
+            homeApps.appendingPathComponent("格律.app"),
+            URL(fileURLWithPath: "/Applications/格律.app"),
+            homeApps.appendingPathComponent("Rulvo.app"),
+            URL(fileURLWithPath: "/Applications/Rulvo.app")
+        ]
+        if let candidate = candidatePaths.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+            return candidate
         }
         return workspace.urlForApplication(withBundleIdentifier: MacRestrictionExchange.originalBundleIdentifier)
     }
@@ -511,20 +549,30 @@ final class MacFocusModel {
 
     private func recordRunningRulvoLocationIfPresent() {
         if let running = workspace.runningApplications.first(where: {
-            $0.bundleIdentifier?.lowercased() == MacRestrictionExchange.originalBundleIdentifier
+            !$0.isTerminated && $0.bundleIdentifier?.lowercased() == MacRestrictionExchange.originalBundleIdentifier
         }) {
+            if !isRulvoAppRunning {
+                isRulvoAppRunning = true
+            }
             if let url = running.bundleURL {
                 lastObservedRulvoAppURL = launchableRulvoURL(from: url)
             }
-            consecutiveRulvoRelaunches = 0
+            rulvoMissingSince = nil
+        } else {
+            if isRulvoAppRunning {
+                isRulvoAppRunning = false
+            }
         }
     }
 
     private func handleWorkspaceAppTerminated(bundleIdentifier: String?, bundleURL: URL?) {
-        guard !isSystemPoweringOff else { return }
         guard bundleIdentifier == MacRestrictionExchange.originalBundleIdentifier else {
             return
         }
+        if isRulvoAppRunning {
+            isRulvoAppRunning = false
+        }
+        guard !isSystemPoweringOff else { return }
         if let bundleURL {
             lastObservedRulvoAppURL = launchableRulvoURL(from: bundleURL)
         }
@@ -536,35 +584,66 @@ final class MacFocusModel {
         }
     }
 
-    private func relaunchRulvoIfSessionStillLocked() {
+    private func relaunchRulvoIfSessionStillLocked(silentBackground: Bool = true) {
         guard !isSystemPoweringOff, configuration.keepRulvoAliveDuringSession else { return }
         // Force fresh schedule read before deciding whether to relaunch.
         cachedScheduleMtime = nil
         refresh()
         guard isLockedByActiveSession else { return }
+        attemptBackgroundRelaunchOfRulvo(now: Date(), silentBackground: silentBackground)
+    }
+
+    private func ensureRulvoRunningInBackgroundIfNeeded(now current: Date) {
+        guard !isSystemPoweringOff,
+              configuration.keepRulvoAliveDuringSession,
+              isLockedByActiveSession else {
+            rulvoMissingSince = nil
+            return
+        }
+        let alreadyRunning = workspace.runningApplications.contains {
+            !$0.isTerminated && $0.bundleIdentifier?.lowercased() == MacRestrictionExchange.originalBundleIdentifier
+        }
+        if alreadyRunning {
+            rulvoMissingSince = nil
+            return
+        }
+        if rulvoMissingSince == nil {
+            rulvoMissingSince = current
+            return
+        }
+        // Grace period so a legitimate exit can clear schedule.json before watchdog relaunches.
+        guard let missingSince = rulvoMissingSince, current.timeIntervalSince(missingSince) >= 2.0 else {
+            return
+        }
+        attemptBackgroundRelaunchOfRulvo(now: current, silentBackground: true)
+    }
+
+    private func attemptBackgroundRelaunchOfRulvo(now current: Date, silentBackground: Bool) {
         let alreadyRunning = workspace.runningApplications.contains {
             !$0.isTerminated && $0.bundleIdentifier?.lowercased() == MacRestrictionExchange.originalBundleIdentifier
         }
         guard !alreadyRunning else { return }
 
-        let current = Date()
         if let last = lastRulvoRelaunchAt, current.timeIntervalSince(last) < 3.0 {
             return
         }
-        guard consecutiveRulvoRelaunches < 5 else { return }
+        // Sliding 60-second rate limit (max 8 relaunches/min) avoids crash loops without permanently giving up.
+        recentRulvoRelaunchTimestamps.removeAll { current.timeIntervalSince($0) > 60 }
+        guard recentRulvoRelaunchTimestamps.count < 8 else { return }
         guard let launchURL = preferredRulvoLaunchURL() else { return }
 
         lastRulvoRelaunchAt = current
-        consecutiveRulvoRelaunches += 1
+        recentRulvoRelaunchTimestamps.append(current)
         let openConfig = NSWorkspace.OpenConfiguration()
         openConfig.activates = false
+        openConfig.hides = silentBackground
         workspace.openApplication(at: launchURL, configuration: openConfig) { _, _ in }
 
         recentEvents.insert(
             MacBlockEvent(
                 timestamp: current,
                 targetName: "格律",
-                detail: "会话进行中禁止关闭，已自动重新拉起",
+                detail: silentBackground ? "会话进行中已自动转入后台守护运行" : "会话进行中禁止关闭，已自动重新拉起",
                 isWebsite: false
             ),
             at: 0
@@ -836,6 +915,8 @@ final class MacFocusModel {
             AppDeleteProtection.setProtectionActive(shouldLockFiles)
             appBundleLocked = AppDeleteProtection.isImmutable(at: Bundle.main.bundleURL)
         }
+
+        ensureRulvoRunningInBackgroundIfNeeded(now: current)
 
         guard applies else { return }
 
