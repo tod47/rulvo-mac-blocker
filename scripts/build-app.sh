@@ -2,26 +2,30 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-1.2.2}"
-BUILD_NUMBER="${BUILD_NUMBER:-20261210}"
+VERSION="${VERSION:-1.3.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-20261211}"
 SIGN_IDENTITY="${DEVELOPER_ID_IDENTITY:--}"
 OUT_DIR="${ROOT_DIR}/build"
 APP_BUNDLE="${OUT_DIR}/RulvoMac.app"
 
-echo "==> Building RulvoMac release binary with SwiftPM..."
+echo "==> Building RulvoMac & rulvo-mcp release binaries with SwiftPM..."
 cd "${ROOT_DIR}"
 swift build -c release --arch arm64
 
-BIN_PATH="${ROOT_DIR}/.build/arm64-apple-macosx/release/RulvoMac"
-if [[ ! -f "${BIN_PATH}" ]]; then
-  BIN_PATH="$(swift build -c release --show-bin-path)/RulvoMac"
+BIN_DIR="${ROOT_DIR}/.build/arm64-apple-macosx/release"
+if [[ ! -f "${BIN_DIR}/RulvoMac" ]]; then
+  BIN_DIR="$(swift build -c release --show-bin-path)"
 fi
 
 echo "==> Assembling ${APP_BUNDLE}..."
 rm -rf "${APP_BUNDLE}"
-mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
-cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/RulvoMac"
+mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources" "${APP_BUNDLE}/Contents/Helpers"
+cp "${BIN_DIR}/RulvoMac" "${APP_BUNDLE}/Contents/MacOS/RulvoMac"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/RulvoMac"
+if [[ -f "${BIN_DIR}/rulvo-mcp" ]]; then
+  cp "${BIN_DIR}/rulvo-mcp" "${APP_BUNDLE}/Contents/Helpers/rulvo-mcp"
+  chmod +x "${APP_BUNDLE}/Contents/Helpers/rulvo-mcp"
+fi
 
 if [[ -f "${ROOT_DIR}/Resources/RulvoMac.icns" ]]; then
   cp "${ROOT_DIR}/Resources/RulvoMac.icns" "${APP_BUNDLE}/Contents/Resources/RulvoMac.icns"

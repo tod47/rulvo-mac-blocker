@@ -40,7 +40,7 @@ struct RulvoMacApp: App {
                 }
                 .onOpenURL { _ in showSettings() }
         }
-        .defaultSize(width: 660, height: 540)
+        .defaultSize(width: 720, height: 580)
         .windowResizability(.contentMinSize)
 
         MenuBarExtra {
@@ -108,6 +108,7 @@ private enum DashboardTab: String, CaseIterable, Identifiable {
     case applications
     case websites
     case alarms
+    case aiAgent
     case protection
 
     var id: String { rawValue }
@@ -118,6 +119,7 @@ private enum DashboardTab: String, CaseIterable, Identifiable {
         case .applications: "应用屏蔽"
         case .websites: "网站屏蔽"
         case .alarms: "闹铃浮窗"
+        case .aiAgent: "AI 管家"
         case .protection: "守护与高级"
         }
     }
@@ -128,6 +130,7 @@ private enum DashboardTab: String, CaseIterable, Identifiable {
         case .applications: "square.grid.2x2"
         case .websites: "globe"
         case .alarms: "bell.badge"
+        case .aiAgent: "sparkles"
         case .protection: "lock.shield"
         }
     }
@@ -143,6 +146,9 @@ private struct RulvoMacDashboardView: View {
     @State private var selectedTab: DashboardTab = .overview
     @State private var pickerSheet: AppPickerSheetState?
     @State private var newDomainInput = ""
+    @State private var aiStore = AIAgentStore()
+    @State private var showAPISettings = false
+    @State private var copiedMCPNotice: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -165,13 +171,17 @@ private struct RulvoMacDashboardView: View {
                     .tabItem { Label(DashboardTab.alarms.title, systemImage: DashboardTab.alarms.systemImage) }
                     .tag(DashboardTab.alarms)
 
+                aiAgentTab
+                    .tabItem { Label(DashboardTab.aiAgent.title, systemImage: DashboardTab.aiAgent.systemImage) }
+                    .tag(DashboardTab.aiAgent)
+
                 protectionTab
                     .tabItem { Label(DashboardTab.protection.title, systemImage: DashboardTab.protection.systemImage) }
                     .tag(DashboardTab.protection)
             }
             .padding(16)
         }
-        .frame(minWidth: 640, minHeight: 500)
+        .frame(minWidth: 700, minHeight: 540)
         .sheet(item: $pickerSheet) { state in
             InstalledAppPickerSheet(model: model, allowed: state.allowed)
         }
@@ -280,6 +290,12 @@ private struct RulvoMacDashboardView: View {
                                 ? "已开启（\(model.configuration.blockedDomains.count) 个域名）"
                                 : "未开启",
                             color: model.configuration.websiteBlockingEnabled ? .primary : .secondary
+                        )
+                        statusRow(
+                            title: "分时段屏蔽预设",
+                            value: model.activeProfile.map { "当前生效：\($0.name)（共 \(model.configuration.profiles.count) 套）" }
+                                ?? "已就绪 \(model.configuration.profiles.count) 套（按课表时段自动切换）",
+                            color: model.activeProfile != nil ? .orange : .primary
                         )
                         statusRow(
                             title: "桌面闹铃浮窗",
@@ -759,7 +775,426 @@ private struct RulvoMacDashboardView: View {
         }
     }
 
-    // MARK: - Tab 5: Protection & Advanced
+    // MARK: - Tab 5: AI Personal Focus Agent & MCP
+
+    private var mcpBinaryPath: String {
+        Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Helpers/rulvo-mcp", isDirectory: false)
+            .path
+    }
+
+    private var codexMCPConfigSnippet: String {
+        """
+        [mcp_servers.rulvo]
+        command = "\(mcpBinaryPath)"
+        args = ["serve"]
+        """
+    }
+
+    private var claudeMCPConfigSnippet: String {
+        """
+        {
+          "mcpServers": {
+            "rulvo": {
+              "command": "\(mcpBinaryPath)",
+              "args": ["serve"]
+            }
+          }
+        }
+        """
+    }
+
+    private var aiAgentTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                if model.configurationLocked {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.shield.fill")
+                            .foregroundStyle(.orange)
+                        Text("严格会话锁定期（防绕过保护）：AI 仍可生成并保存待选课表，但禁止修改/放宽当前屏蔽预设，返回格律首页后解锁。")
+                            .font(.caption)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
+                }
+
+                // 1. Natural Language Planner Card
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label("AI 日程与屏蔽管家（BYOK）", systemImage: "sparkles")
+                                .font(.headline)
+                            Spacer()
+                            Button(showAPISettings ? "收起模型配置" : "模型 / API 配置") {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    showAPISettings.toggle()
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        Text("用一句话告诉 AI 你今天或明天要做什么，AI 会结合本机已装软件（\(model.installedApps.count) 个）、格律铃声库与近期专注记录，自动生成带时间段任务说明与分时段屏蔽策略的课表。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        if showAPISettings || (aiStore.settings.apiKey.isEmpty && aiStore.settings.provider != AIAgentProviderPreset.ollama.rawValue) {
+                            aiSettingsEditor
+                        }
+
+                        // Quick prompt inspiration chips
+                        HStack(spacing: 6) {
+                            quickPromptChip("编程 + 刷题全天", prompt: "帮我排一份 09:00-22:00 的作息表：上午写 Swift/Python 代码，放行开发工具和终端但屏蔽社交视频网站；下午做 2 套数学真题全屏蔽；晚上复盘错题并阅读文档；每段 50-90 分钟并配轻柔铃声。")
+                            quickPromptChip("周末论文冲刺", prompt: "排一份周末论文写作日（09:30-21:30）：上午读文献做笔记，只放行 PDF 和笔记软件；下午专注写作；晚上整理参考文献；全部使用轻柔提示音，屏蔽视频和社交网站。")
+                            quickPromptChip("考前全屏蔽模拟", prompt: "安排一天考前全真模拟（08:30-21:30），严格按上下课铃声走，上午和下午各一场全屏蔽模拟考，晚上错题复盘。")
+                            Spacer()
+                        }
+
+                        TextEditor(text: $aiStore.promptText)
+                            .font(.body)
+                            .frame(height: 76)
+                            .padding(6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(Color.primary.opacity(0.04))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                            )
+                            .overlay(alignment: .topLeading) {
+                                if aiStore.promptText.isEmpty {
+                                    Text("例如：明天上午写代码放行 Xcode/Cursor 和终端，下午刷数一真题全屏蔽，晚上复盘英语作文，铃声轻柔一点...")
+                                        .font(.callout)
+                                        .foregroundStyle(.tertiary)
+                                        .padding(11)
+                                        .allowsHitTesting(false)
+                                }
+                            }
+
+                        HStack(spacing: 10) {
+                            Button {
+                                aiStore.generate(using: model)
+                            } label: {
+                                if aiStore.isGenerating {
+                                    HStack(spacing: 6) {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                        Text("AI 正在排班与配置屏蔽...")
+                                    }
+                                } else {
+                                    Label("生成定制课表与屏蔽策略", systemImage: "wand.and.stars")
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(aiStore.isGenerating)
+
+                            Toggle("导入后切换为今日课表", isOn: $aiStore.settings.autoSelectImportedPlan)
+                                .toggleStyle(.checkbox)
+                                .font(.caption)
+
+                            Spacer()
+                        }
+
+                        if let err = aiStore.errorMessage {
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                        if let feedback = aiStore.applyFeedback {
+                            Text(feedback)
+                                .font(.caption)
+                                .foregroundStyle(.blue)
+                        }
+                        if let result = model.lastIncomingPlanResult {
+                            HStack(spacing: 6) {
+                                Image(systemName: result.succeeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                    .foregroundStyle(result.succeeded ? .green : .orange)
+                                Text("格律反馈：\(result.message)")
+                                    .font(.caption)
+                                    .foregroundStyle(result.succeeded ? .green : .orange)
+                            }
+                        }
+                    }
+                    .padding(6)
+                }
+
+                // 2. Generated Proposal Preview Card
+                if let proposal = aiStore.proposal {
+                    aiProposalPreviewCard(proposal)
+                }
+
+                // 3. Per-Slot Blocking Profiles Management
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label("分时段屏蔽预设（\(model.configuration.profiles.count) 套）", systemImage: "slider.horizontal.3")
+                                .font(.headline)
+                            Spacer()
+                            Button("恢复默认模板") {
+                                model.resetDefaultProfiles()
+                            }
+                            .controlSize(.small)
+                            .disabled(model.configurationLocked)
+                        }
+
+                        Text("课表中的每个时段可绑定不同的屏蔽预设（例如上午用「编程专注」、下午用「全屏蔽冲刺」），到点自动切换。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        ForEach(model.configuration.profiles) { profile in
+                            HStack(alignment: .top, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(profile.name)
+                                            .font(.callout.weight(.semibold))
+                                        Text(profile.id)
+                                            .font(.caption2.monospaced())
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.primary.opacity(0.08)))
+                                        if model.activeProfile?.id == profile.id {
+                                            Text("生效中")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.orange)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Capsule().fill(Color.orange.opacity(0.15)))
+                                        }
+                                    }
+                                    if let summary = profile.summary, !summary.isEmpty {
+                                        Text(summary)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(profileDetailLine(profile))
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                }
+                                Spacer()
+                                Button(role: .destructive) {
+                                    model.deleteProfile(id: profile.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(model.configurationLocked)
+                            }
+                            .padding(.vertical, 4)
+                            if profile.id != model.configuration.profiles.last?.id {
+                                Divider()
+                            }
+                        }
+                    }
+                    .padding(6)
+                }
+
+                // 4. External Agent (Codex / Claude Code / MCP) Card
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label("接入外部 Agent（Codex / Claude Code / MCP）", systemImage: "terminal")
+                                .font(.headline)
+                            Spacer()
+                            if let copiedMCPNotice {
+                                Text(copiedMCPNotice)
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            }
+                        }
+
+                        Text("RulvoMac 内置零依赖原生 MCP 服务 `rulvo-mcp`，支持 Codex、Claude Code、Cursor 等 Agent 直接读取本机软件列表、近期专注数据，并一键布置格律课表与分时段屏蔽（严格会话锁定期自动开启防绕过保护）。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        HStack(spacing: 8) {
+                            Button("复制 Codex config.toml 配置", systemImage: "doc.on.doc") {
+                                copyToPasteboard(codexMCPConfigSnippet, notice: "已复制 Codex MCP 配置")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button("复制 Claude / MCP JSON 配置", systemImage: "doc.on.doc") {
+                                copyToPasteboard(claudeMCPConfigSnippet, notice: "已复制 MCP JSON 配置")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button("复制 CLI 路径", systemImage: "folder") {
+                                copyToPasteboard(mcpBinaryPath, notice: "已复制 rulvo-mcp 路径")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Spacer()
+                        }
+
+                        Text(codexMCPConfigSnippet)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
+                    }
+                    .padding(6)
+                }
+            }
+        }
+    }
+
+    private var aiSettingsEditor: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("模型预设：")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ForEach(AIAgentProviderPreset.allCases) { preset in
+                    Button(preset.title) {
+                        aiStore.applyProviderPreset(preset)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .tint(aiStore.settings.provider == preset.rawValue ? .accentColor : .secondary)
+                }
+                Spacer()
+            }
+
+            HStack(spacing: 8) {
+                TextField("Base URL（OpenAI 兼容，如 https://api.openai.com/v1）", text: $aiStore.settings.baseURL)
+                    .textFieldStyle(.roundedBorder)
+                TextField("模型名（如 gpt-4o-mini）", text: $aiStore.settings.model)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 170)
+            }
+
+            SecureField(
+                aiStore.settings.provider == AIAgentProviderPreset.ollama.rawValue
+                    ? "本地 Ollama 无需 API Key（可留空）"
+                    : "API Key（仅保存在本机，直接请求所填接口）",
+                text: $aiStore.settings.apiKey
+            )
+            .textFieldStyle(.roundedBorder)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
+    }
+
+    private func quickPromptChip(_ title: String, prompt: String) -> some View {
+        Button(title) {
+            aiStore.promptText = prompt
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
+    }
+
+    private func aiProposalPreviewCard(_ proposal: AIGeneratedScheduleProposal) -> some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("AI 方案预览：\(proposal.planTitle)")
+                            .font(.headline)
+                        Text(proposal.reasoning)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("一键应用到格律 & RulvoMac", systemImage: "checkmark.circle.fill") {
+                        aiStore.applyCurrentProposal(to: model)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+
+                if !proposal.profiles.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("配套屏蔽预设（\(proposal.profiles.count) 套）")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            ForEach(proposal.profiles) { p in
+                                Text("\(p.name)（放行 \(p.allowedIdentifiers.count) · 站点 \(p.blockedDomains.count)）")
+                                    .font(.caption2)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                ForEach(Array(proposal.items.enumerated()), id: \.offset) { _, item in
+                    HStack(alignment: .top, spacing: 10) {
+                        Text("\(AIAgentPlannerClient.formatMinutes(item.startMinutes)) - \(AIAgentPlannerClient.formatMinutes(item.endMinutes))")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 90, alignment: .leading)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(item.title)
+                                    .font(.callout.weight(.medium))
+                                if item.isBlockingEnabled {
+                                    Text(item.blockingProfileID.map { "屏蔽:\($0)" } ?? "默认屏蔽")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.orange.opacity(0.14)))
+                                } else {
+                                    Text("休息/不屏蔽")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.primary.opacity(0.07)))
+                                }
+                            }
+                            if let note = item.taskNote, !note.isEmpty {
+                                Text(note)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text("铃声：\(AIAgentSoundCatalog.soundLabel(for: item.startSoundID)) → \(AIAgentSoundCatalog.soundLabel(for: item.endSoundID))")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        Spacer()
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+            .padding(6)
+        }
+    }
+
+    private func profileDetailLine(_ profile: MacRestrictionExchange.BlockingProfile) -> String {
+        let scopeText = MacRestrictionScope(rawValue: profile.scope)?.shortTitle ?? profile.scope
+        var parts = [scopeText]
+        if !profile.allowedIdentifiers.isEmpty {
+            parts.append("放行 \(profile.allowedIdentifiers.count) 个应用")
+        }
+        if !profile.blockedIdentifiers.isEmpty {
+            parts.append("屏蔽 \(profile.blockedIdentifiers.count) 个应用")
+        }
+        if !profile.categories.isEmpty {
+            parts.append("分类 \(profile.categories.count) 个")
+        }
+        if profile.websiteBlockingEnabled && !profile.blockedDomains.isEmpty {
+            parts.append("屏蔽 \(profile.blockedDomains.count) 个网站")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func copyToPasteboard(_ text: String, notice: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        copiedMCPNotice = notice
+    }
+
+    // MARK: - Tab 6: Protection & Advanced
 
     private var protectionTab: some View {
         ScrollView {

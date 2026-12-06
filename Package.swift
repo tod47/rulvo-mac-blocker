@@ -7,12 +7,17 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "RulvoMac", targets: ["RulvoMac"])
+        .executable(name: "RulvoMac", targets: ["RulvoMac"]),
+        .executable(name: "rulvo-mcp", targets: ["RulvoMCP"])
     ],
     targets: [
         .executableTarget(
             name: "RulvoMac",
             path: "Sources/RulvoMac"
+        ),
+        .executableTarget(
+            name: "RulvoMCP",
+            path: "Sources/RulvoMCP"
         ),
         .target(
             name: "RulvoMacRules",

@@ -89,6 +89,8 @@ struct MacRestrictionExchange: Sendable {
         let start: Date
         let end: Date
         var label: String? = nil
+        var profileID: String? = nil
+        var taskNote: String? = nil
 
         var isReservation: Bool { id.hasPrefix("hengshui.reserved.") }
         var isExam: Bool { id.hasPrefix("hengshui.exam.") }
@@ -106,6 +108,208 @@ struct MacRestrictionExchange: Sendable {
         func isActive(at date: Date) -> Bool {
             start <= date && date < end
         }
+    }
+
+    /// Reusable per-slot blocking policy (e.g. "coding", "reading", "exam") that
+    /// RulvoMac switches to automatically when an active `Window.profileID` matches.
+    struct BlockingProfile: Codable, Equatable, Identifiable, Sendable {
+        var id: String
+        var name: String
+        var summary: String? = nil
+        /// `"allApplications"`, `"selectedApplications"`, or `"selectedCategories"`
+        var scope: String = "allApplications"
+        var blockedIdentifiers: [String] = []
+        var allowedIdentifiers: [String] = []
+        var categories: [String] = []
+        var blockSystemBypassTools: Bool = false
+        var websiteBlockingEnabled: Bool = false
+        var blockedDomains: [String] = []
+
+        static let builtInTemplates: [BlockingProfile] = [
+            BlockingProfile(
+                id: "coding",
+                name: "编程专注",
+                summary: "放行开发工具与文档浏览器，屏蔽社交、视频与娱乐站点。",
+                scope: "allApplications",
+                blockedIdentifiers: [],
+                allowedIdentifiers: [
+                    "com.apple.dt.xcode",
+                    "com.microsoft.vscode",
+                    "com.todesktop.230313mzl4w4u92",
+                    "dev.zed.zed",
+                    "com.apple.terminal",
+                    "com.googlecode.iterm2",
+                    "com.apple.safari",
+                    "com.google.chrome"
+                ],
+                categories: [],
+                blockSystemBypassTools: false,
+                websiteBlockingEnabled: true,
+                blockedDomains: [
+                    "bilibili.com", "youtube.com", "douyin.com", "xiaohongshu.com",
+                    "weibo.com", "zhihu.com", "x.com", "twitter.com", "reddit.com"
+                ]
+            ),
+            BlockingProfile(
+                id: "reading",
+                name: "阅读与笔记",
+                summary: "仅放行 PDF、笔记与词典类软件，屏蔽社交视频与游戏。",
+                scope: "allApplications",
+                blockedIdentifiers: [],
+                allowedIdentifiers: [
+                    "com.apple.preview",
+                    "com.apple.notes",
+                    "com.apple.ibooksx",
+                    "md.obsidian",
+                    "notion.id",
+                    "net.ankiweb.dtop",
+                    "com.goodnotes.goodnotes"
+                ],
+                categories: [],
+                blockSystemBypassTools: false,
+                websiteBlockingEnabled: true,
+                blockedDomains: [
+                    "bilibili.com", "youtube.com", "douyin.com", "xiaohongshu.com",
+                    "weibo.com", "taobao.com", "jd.com"
+                ]
+            ),
+            BlockingProfile(
+                id: "exam",
+                name: "全屏蔽冲刺",
+                summary: "屏蔽除系统必要进程外的所有普通应用，适合模拟考与深度刷题。",
+                scope: "allApplications",
+                blockedIdentifiers: [],
+                allowedIdentifiers: [],
+                categories: [],
+                blockSystemBypassTools: true,
+                websiteBlockingEnabled: true,
+                blockedDomains: [
+                    "bilibili.com", "youtube.com", "douyin.com", "xiaohongshu.com",
+                    "weibo.com", "zhihu.com", "x.com"
+                ]
+            )
+        ]
+    }
+
+    struct InstalledAppSummary: Codable, Equatable, Identifiable, Sendable {
+        let id: String
+        let name: String
+        var categoryID: String? = nil
+        var categoryTitle: String? = nil
+    }
+
+    struct BlockEventSummary: Codable, Equatable, Sendable {
+        let timestamp: Date
+        let targetName: String
+        let detail: String
+        let isWebsite: Bool
+    }
+
+    struct CompanionContextSnapshot: Codable, Equatable, Sendable {
+        let updatedAt: Date
+        let version: String
+        let configurationLocked: Bool
+        let restrictionInEffect: Bool
+        var activeWindowLabel: String? = nil
+        var activeProfileID: String? = nil
+        var activeTaskNote: String? = nil
+        let defaultScope: String
+        let defaultEnforcementMode: String
+        let defaultAlarmPopupMode: String
+        let defaultBlockedIdentifiers: [String]
+        let defaultAllowedIdentifiers: [String]
+        let defaultCategories: [String]
+        let defaultWebsiteBlockingEnabled: Bool
+        let defaultBlockedDomains: [String]
+        let profiles: [BlockingProfile]
+        let installedApps: [InstalledAppSummary]
+        let recentBlockEvents: [BlockEventSummary]
+    }
+
+    struct RulvoPlanSummary: Codable, Equatable, Identifiable, Sendable {
+        let id: String
+        let title: String
+        let isSelected: Bool
+        let isBuiltIn: Bool
+        let stageCount: Int
+        let blockingStageCount: Int
+        var firstStartMinutes: Int? = nil
+        var lastEndMinutes: Int? = nil
+    }
+
+    struct RulvoDailyFocusSummary: Codable, Equatable, Sendable {
+        let dateKey: String
+        let studyMinutes: Int
+        let completedSessions: Int
+    }
+
+    struct RulvoContextSnapshot: Codable, Equatable, Sendable {
+        let updatedAt: Date
+        let canSelectSchedulePlan: Bool
+        let activeSessionRunning: Bool
+        var selectedPlanID: String? = nil
+        var selectedPlanTitle: String? = nil
+        let plans: [RulvoPlanSummary]
+        let recentDailyFocus: [RulvoDailyFocusSummary]
+        var upcomingExamTitle: String? = nil
+        var upcomingExamDaysRemaining: Int? = nil
+    }
+
+    struct IncomingAudioCue: Codable, Equatable, Sendable {
+        var title: String
+        var fireMinutes: Int
+        var soundID: String
+    }
+
+    struct IncomingScheduleItem: Codable, Equatable, Sendable {
+        var title: String
+        var stage: String
+        var startMinutes: Int
+        var endMinutes: Int
+        var isEnabled: Bool = true
+        var isBlockingEnabled: Bool = true
+        var startSoundID: String? = nil
+        var endSoundID: String? = nil
+        var internalAudioCues: [IncomingAudioCue] = []
+        var blockingProfileID: String? = nil
+        var taskNote: String? = nil
+    }
+
+    struct IncomingPlanRequest: Codable, Equatable, Sendable {
+        var requestID: UUID = UUID()
+        var createdAt: Date = Date()
+        var source: String = "ai"
+        var planTitle: String
+        var selectAfterSaving: Bool = true
+        var replaceExistingByTitle: Bool = true
+        var items: [IncomingScheduleItem]
+    }
+
+    struct IncomingPlanResult: Codable, Equatable, Sendable {
+        let requestID: UUID
+        let processedAt: Date
+        let succeeded: Bool
+        var savedPlanID: String? = nil
+        var selected: Bool = false
+        var deferredSelectionDueToLock: Bool = false
+        let message: String
+    }
+
+    struct IncomingProfilesRequest: Codable, Equatable, Sendable {
+        var requestID: UUID = UUID()
+        var createdAt: Date = Date()
+        var source: String = "ai"
+        var replaceAll: Bool = false
+        var profiles: [BlockingProfile]
+    }
+
+    struct IncomingProfilesResult: Codable, Equatable, Sendable {
+        let requestID: UUID
+        let processedAt: Date
+        let succeeded: Bool
+        var rejectedDueToLock: Bool = false
+        let profileCount: Int
+        let message: String
     }
 
     /// Locks configuration & quit/delete controls for the entire active study session
@@ -232,6 +436,30 @@ struct MacRestrictionExchange: Sendable {
         read(AlarmSchedule.self, name: "alarms.json")
     }
 
+    func companionContext() -> CompanionContextSnapshot? {
+        read(CompanionContextSnapshot.self, name: "companion-context.json")
+    }
+
+    func rulvoContext() -> RulvoContextSnapshot? {
+        read(RulvoContextSnapshot.self, name: "rulvo-context.json")
+    }
+
+    func incomingPlanRequest() -> IncomingPlanRequest? {
+        read(IncomingPlanRequest.self, name: "incoming-plan.json")
+    }
+
+    func incomingPlanResult() -> IncomingPlanResult? {
+        read(IncomingPlanResult.self, name: "incoming-plan-result.json")
+    }
+
+    func incomingProfilesRequest() -> IncomingProfilesRequest? {
+        read(IncomingProfilesRequest.self, name: "incoming-profiles.json")
+    }
+
+    func incomingProfilesResult() -> IncomingProfilesResult? {
+        read(IncomingProfilesResult.self, name: "incoming-profiles-result.json")
+    }
+
     func publishServiceStatus(_ status: ServiceStatus) throws {
         try write(status, name: "service.json")
     }
@@ -248,6 +476,42 @@ struct MacRestrictionExchange: Sendable {
 
     func publishAlarmSchedule(_ alarms: AlarmSchedule) throws {
         try write(alarms, name: "alarms.json")
+        Self.postChangeNotification()
+    }
+
+    func publishCompanionContext(_ snapshot: CompanionContextSnapshot) throws {
+        try write(snapshot, name: "companion-context.json")
+    }
+
+    func publishRulvoContext(_ snapshot: RulvoContextSnapshot) throws {
+        try write(snapshot, name: "rulvo-context.json")
+    }
+
+    func publishIncomingPlanRequest(_ request: IncomingPlanRequest) throws {
+        try write(request, name: "incoming-plan.json")
+        Self.postChangeNotification()
+    }
+
+    func clearIncomingPlanRequest() {
+        removeFile(named: "incoming-plan.json")
+    }
+
+    func publishIncomingPlanResult(_ result: IncomingPlanResult) throws {
+        try write(result, name: "incoming-plan-result.json")
+        Self.postChangeNotification()
+    }
+
+    func publishIncomingProfilesRequest(_ request: IncomingProfilesRequest) throws {
+        try write(request, name: "incoming-profiles.json")
+        Self.postChangeNotification()
+    }
+
+    func clearIncomingProfilesRequest() {
+        removeFile(named: "incoming-profiles.json")
+    }
+
+    func publishIncomingProfilesResult(_ result: IncomingProfilesResult) throws {
+        try write(result, name: "incoming-profiles-result.json")
         Self.postChangeNotification()
     }
 
@@ -272,5 +536,10 @@ struct MacRestrictionExchange: Sendable {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent(name, isDirectory: false)
         try JSONEncoder().encode(value).write(to: url, options: .atomic)
+    }
+
+    private func removeFile(named name: String) {
+        let url = directory.appendingPathComponent(name, isDirectory: false)
+        try? FileManager.default.removeItem(at: url)
     }
 }

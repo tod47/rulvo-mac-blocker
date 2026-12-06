@@ -36,6 +36,45 @@
   - 默认开启 **严格时段防删除锁（`UF_IMMUTABLE`）**：进入严格时段自动锁定 `RulvoMac.app` 与守护配置，访达无法拖进废纸篓或改名，普通删除命令会被拒绝；屏蔽结束自动解锁，绝不影响正常更新和卸载；
   - 可选在严格时段同时拦截「活动监视器」与常见终端工具（Terminal / iTerm2 / Warp / Ghostty）。
 - **15 秒规则快速测试**：无需等待上课时间，安装后即可一键验证规则是否生效。
+- **分时段差异化屏蔽预设（Blocking Profiles）**：内置「编程专注」「阅读与笔记」「全屏蔽冲刺」等预设并支持自定义或由 AI 动态生成，课表中不同时间段到点自动切换对应的应用白名单与网站黑名单。
+- **内置「AI 日程与屏蔽管家」（BYOK）**：支持 OpenAI / DeepSeek / Google Gemini / 本地 Ollama 或任意 OpenAI 兼容端点，结合本机真实软件列表、格律铃声库与近期专注记录，一句话生成完整作息表、每时段任务说明与分时段屏蔽策略并一键同步到格律。
+- **原生零依赖 MCP Server & CLI（`rulvo-mcp`）**：随 App 打包于 `RulvoMac.app/Contents/Helpers/rulvo-mcp`，支持 Codex、Claude Code、Cursor 等外部 Agent 直接读取状态、查询本机软件/铃声、管理分时段屏蔽预设与下发定制课表，同时受严格会话安全锁保护（严禁 AI 在专注途中帮用户放宽屏蔽）。
+
+---
+
+## 接入外部 AI Agent（Codex / Claude Code / MCP）
+
+安装 `RulvoMac.app` 后，即可直接将内置的 `rulvo-mcp` 接入你常用的 Agent，把格律升级为 Personal Focus Agent：
+
+### 1. Codex (`~/.codex/config.toml`)
+```toml
+[mcp_servers.rulvo]
+command = "/Applications/RulvoMac.app/Contents/Helpers/rulvo-mcp"
+args = ["serve"]
+```
+
+### 2. Claude Code / Cursor (`mcpServers` JSON)
+```json
+{
+  "mcpServers": {
+    "rulvo": {
+      "command": "/Applications/RulvoMac.app/Contents/Helpers/rulvo-mcp",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
+### 3. 直接在终端调用 CLI
+```bash
+/Applications/RulvoMac.app/Contents/Helpers/rulvo-mcp status
+/Applications/RulvoMac.app/Contents/Helpers/rulvo-mcp apps
+/Applications/RulvoMac.app/Contents/Helpers/rulvo-mcp sounds
+/Applications/RulvoMac.app/Contents/Helpers/rulvo-mcp profiles
+/Applications/RulvoMac.app/Contents/Helpers/rulvo-mcp apply ./my-plan.json
+```
+
+> **安全锁原则**：当格律处于严格学习会话锁定期（含课间）时，`rulvo-mcp` 会自动拦截任何修改/放宽当前屏蔽预设的请求；下发的新课表只会安全保存至课表库，待返回首页解锁后才可切换生效。
 
 ---
 
@@ -77,9 +116,9 @@ NOTARY_PROFILE="your-notarytool-profile" \
 
 ## 隐私与安全承诺
 
-本工具完全开源，**不联网、不收集任何数据、不上传使用记录**：
-- 仅在本地读取格律写入的屏蔽时间窗文件（`~/Library/Group Containers/group.com.hengshuimode.simulator/MacRestrictions/v2/schedule.json`）；
-- 所有规则保存在本地 `UserDefaults`；
+本工具完全开源，**默认不联网、不收集任何数据、不上传使用记录**：
+- 仅在本地共享容器（`~/Library/Group Containers/group.com.hengshuimode.simulator/MacRestrictions/v2/`）与格律 App 交换日程、主题色、闹铃与屏蔽上下文；
+- 所有规则与 API Key 仅保存在本机 `UserDefaults`；只有当你主动在「AI 管家」点击生成时，才会向你自己填写的 API 端点（或本地 Ollama）发送请求；
 - 浏览器网站屏蔽仅在开启该开关且处于严格时段时，检查当前活跃标签页的域名是否命中你配置的黑名单，不记录浏览历史。
 
 ---

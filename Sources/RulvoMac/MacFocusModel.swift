@@ -28,7 +28,7 @@ private let darwinChangeCallback: CFNotificationCallback = { _, _, _, _, _ in
 @MainActor
 @Observable
 final class MacFocusModel {
-    static let companionVersion = "1.2.2"
+    static let companionVersion = "1.3.0"
 
     struct Configuration: Codable, Equatable {
         var scope: MacRestrictionScope = .allApplications
@@ -43,6 +43,7 @@ final class MacFocusModel {
         var websiteBlockingEnabled: Bool = false
         var blockedDomains: [String] = []
         var showShieldOverlay: Bool = true
+        var profiles: [MacRestrictionExchange.BlockingProfile] = MacRestrictionExchange.BlockingProfile.builtInTemplates
 
         init() {}
 
@@ -60,6 +61,8 @@ final class MacFocusModel {
             websiteBlockingEnabled = try container.decodeIfPresent(Bool.self, forKey: .websiteBlockingEnabled) ?? false
             blockedDomains = try container.decodeIfPresent([String].self, forKey: .blockedDomains) ?? []
             showShieldOverlay = try container.decodeIfPresent(Bool.self, forKey: .showShieldOverlay) ?? true
+            profiles = try container.decodeIfPresent([MacRestrictionExchange.BlockingProfile].self, forKey: .profiles)
+                ?? MacRestrictionExchange.BlockingProfile.builtInTemplates
         }
 
         var policy: MacApplicationRestrictionPolicy {
@@ -72,6 +75,16 @@ final class MacFocusModel {
                 websiteBlockingEnabled: websiteBlockingEnabled,
                 blockedDomains: Set(blockedDomains)
             )
+        }
+
+        func resolvePolicy(for profileID: String?) -> (policy: MacApplicationRestrictionPolicy, profile: MacRestrictionExchange.BlockingProfile?) {
+            guard let rawID = profileID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawID.isEmpty,
+                  let matched = profiles.first(where: { $0.id.caseInsensitiveCompare(rawID) == .orderedSame }) else {
+                return (policy, nil)
+            }
+            let profilePolicy = MacApplicationRestrictionPolicy.from(profile: matched)
+            return profilePolicy.isConfigured ? (profilePolicy, matched) : (policy, nil)
         }
     }
 
@@ -86,7 +99,10 @@ final class MacFocusModel {
     private(set) var configurationLocked = false
     private(set) var sessionLockLabel: String?
     private(set) var activeWindow: MacRestrictionExchange.Window?
+    private(set) var activeProfile: MacRestrictionExchange.BlockingProfile?
     private(set) var nextWindow: MacRestrictionExchange.Window?
+    private(set) var rulvoContext: MacRestrictionExchange.RulvoContextSnapshot?
+    private(set) var lastIncomingPlanResult: MacRestrictionExchange.IncomingPlanResult?
     private(set) var syncedThemeColors: MacRestrictionExchange.ThemeColors = .default
     private(set) var hasSyncedThemeFromApp = false
     private(set) var upcomingAlarms: [MacRestrictionExchange.AlarmEvent] = []
@@ -122,7 +138,13 @@ final class MacFocusModel {
 
     var activeSessionTitle: String {
         if isQuickTestActive { return "15 秒规则测试中" }
-        if let label = activeWindow?.label, !label.isEmpty { return label }
+        if let window = activeWindow {
+            let base = (window.label?.isEmpty == false) ? window.label! : "严格模式屏蔽中"
+            if let note = window.taskNote, !note.isEmpty {
+                return "\(base) · \(note)"
+            }
+            return base
+        }
         if isInSessionBreak { return sessionLockLabel ?? "课间休息（会话进行中）" }
         return "严格模式屏蔽中"
     }
@@ -166,6 +188,11 @@ final class MacFocusModel {
     private var cachedThemeMtime: Date?
     private var cachedAlarmsMtime: Date?
     private var cachedAlarmSchedule: MacRestrictionExchange.AlarmSchedule?
+    private var cachedRulvoContextMtime: Date?
+    private var cachedIncomingProfilesMtime: Date?
+    private var cachedIncomingPlanResultMtime: Date?
+    private var lastProcessedProfilesRequestID: UUID?
+    private var lastContextPublishAt: Date?
     private var lastObservedSecond: Int64 = 0
 
     @ObservationIgnored private var refreshTimer: Timer?
@@ -418,6 +445,8 @@ final class MacFocusModel {
             MacRestrictionExchange.serviceBundleIdentifier
         ]
         installedApps = await InstalledAppScanner.scan(excludingIdentifiers: excluded)
+        lastContextPublishAt = nil
+        publishCompanionContextIfNeeded(now: Date())
     }
 
     func setLoginItemEnabled(_ enabled: Bool) {
@@ -820,7 +849,103 @@ final class MacFocusModel {
         guard let data = try? JSONEncoder().encode(configuration) else { return }
         UserDefaults.standard.set(data, forKey: Self.configurationKey)
         lastHeartbeat = nil
+        lastContextPublishAt = nil
         refresh()
+    }
+
+    // MARK: - Per-Slot Blocking Profiles & AI Agent Bridge
+
+    func upsertProfile(_ profile: MacRestrictionExchange.BlockingProfile) {
+        guard !configurationLocked else { return }
+        let normalized = sanitizeProfile(profile)
+        guard !normalized.id.isEmpty, !normalized.name.isEmpty else { return }
+        if let index = configuration.profiles.firstIndex(where: { $0.id.caseInsensitiveCompare(normalized.id) == .orderedSame }) {
+            configuration.profiles[index] = normalized
+        } else {
+            configuration.profiles.append(normalized)
+        }
+        saveConfiguration()
+    }
+
+    func deleteProfile(id: String) {
+        guard !configurationLocked else { return }
+        configuration.profiles.removeAll { $0.id.caseInsensitiveCompare(id) == .orderedSame }
+        saveConfiguration()
+    }
+
+    func resetDefaultProfiles() {
+        guard !configurationLocked else { return }
+        configuration.profiles = MacRestrictionExchange.BlockingProfile.builtInTemplates
+        saveConfiguration()
+    }
+
+    /// Applies an AI-generated schedule plan (forwarded to Rulvo) and any custom per-slot profiles.
+    /// Enforces the anti-bypass session lock: profiles cannot be weakened during an active session.
+    func applyAIGeneratedPlan(
+        request: MacRestrictionExchange.IncomingPlanRequest,
+        profiles: [MacRestrictionExchange.BlockingProfile]
+    ) -> (profileStatus: String, planQueued: Bool, errorMessage: String?) {
+        let profileStatus: String
+        if profiles.isEmpty {
+            profileStatus = "未修改屏蔽预设（沿用现有规则）"
+        } else if configurationLocked {
+            profileStatus = "当前处于严格会话锁定期，已拦截对屏蔽预设的修改（防绕过保护）"
+        } else {
+            let cleaned = profiles.map(sanitizeProfile).filter { !$0.id.isEmpty && !$0.name.isEmpty }
+            for profile in cleaned {
+                if let index = configuration.profiles.firstIndex(where: { $0.id.caseInsensitiveCompare(profile.id) == .orderedSame }) {
+                    configuration.profiles[index] = profile
+                } else {
+                    configuration.profiles.append(profile)
+                }
+            }
+            saveConfiguration()
+            profileStatus = "已同步 \(cleaned.count) 套分时段屏蔽预设"
+        }
+
+        guard let exchange else {
+            return (profileStatus, false, "未找到共享容器，无法同步到格律。")
+        }
+        do {
+            lastSelfHeartbeatWriteAt = Date()
+            try exchange.publishIncomingPlanRequest(request)
+            if !isRulvoAppRunning {
+                return (
+                    profileStatus,
+                    true,
+                    "课表请求已写入队列，但格律当前未运行；请点右上角「打开格律」自动导入。"
+                )
+            }
+            return (profileStatus, true, nil)
+        } catch {
+            return (profileStatus, false, "写入课表同步请求失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func sanitizeProfile(_ raw: MacRestrictionExchange.BlockingProfile) -> MacRestrictionExchange.BlockingProfile {
+        let id = raw.id
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: " ", with: "-")
+        let name = raw.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validScope = MacRestrictionScope(rawValue: raw.scope)?.rawValue ?? MacRestrictionScope.allApplications.rawValue
+        let blocked = Array(Set(raw.blockedIdentifiers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter(Self.canSelect))).sorted()
+        let allowed = Array(Set(raw.allowedIdentifiers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter(Self.canSelect))).sorted()
+        let validCategories = Set(MacApplicationCategory.available.map(\.id))
+        let categories = Array(Set(raw.categories.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { validCategories.contains($0) })).sorted()
+        let domains = Array(Set(raw.blockedDomains.compactMap { MacDomainMatcher.normalize($0) })).sorted()
+        return MacRestrictionExchange.BlockingProfile(
+            id: id,
+            name: name.isEmpty ? id : name,
+            summary: raw.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
+            scope: validScope,
+            blockedIdentifiers: blocked,
+            allowedIdentifiers: allowed,
+            categories: categories,
+            blockSystemBypassTools: raw.blockSystemBypassTools,
+            websiteBlockingEnabled: raw.websiteBlockingEnabled && !domains.isEmpty,
+            blockedDomains: domains
+        )
     }
 
     private func publishDisconnected() {
@@ -842,6 +967,9 @@ final class MacFocusModel {
         cachedScheduleMtime = nil
         cachedThemeMtime = nil
         cachedAlarmsMtime = nil
+        cachedRulvoContextMtime = nil
+        cachedIncomingProfilesMtime = nil
+        cachedIncomingPlanResultMtime = nil
     }
 
     private func fileMtime(named fileName: String) -> Date? {
@@ -882,9 +1010,11 @@ final class MacFocusModel {
 
         recordRunningRulvoLocationIfPresent()
 
-        let policy = configuration.policy
-        publishHeartbeatIfNeeded(now: current, policy: policy)
+        let basePolicy = configuration.policy
+        publishHeartbeatIfNeeded(now: current, policy: basePolicy)
         syncThemeColorsFromExchange()
+        syncRulvoContextFromExchange()
+        syncIncomingPlanResultFromExchange()
 
         let schedule = readCachedSchedule()
         let syncedWindow = connected ? schedule?.activeWindow(at: current) : nil
@@ -895,11 +1025,16 @@ final class MacFocusModel {
         let lockLabel = syncedSessionLocked ? schedule?.sessionLock?.label : nil
         if sessionLockLabel != lockLabel { sessionLockLabel = lockLabel }
 
+        let resolved = configuration.resolvePolicy(for: syncedWindow?.profileID)
+        let effectivePolicy = isQuickTestActive ? basePolicy : resolved.policy
+        let resolvedProfile = isQuickTestActive ? nil : resolved.profile
+        if activeProfile != resolvedProfile { activeProfile = resolvedProfile }
+
         checkDueDesktopAlarms(now: current, syncedWindow: syncedWindow)
 
-        let applies = policy.isConfigured && (syncedWindow != nil || isQuickTestActive)
-        let configLocked = applies || (policy.isConfigured && syncedSessionLocked)
-        let shouldLockFiles = configuration.antiDeleteProtectionEnabled && policy.isConfigured && syncedSessionLocked
+        let applies = effectivePolicy.isConfigured && (syncedWindow != nil || isQuickTestActive)
+        let configLocked = applies || (basePolicy.isConfigured && syncedSessionLocked)
+        let shouldLockFiles = configuration.antiDeleteProtectionEnabled && basePolicy.isConfigured && syncedSessionLocked
         if restrictionInEffect != applies {
             restrictionInEffect = applies
             if !applies {
@@ -916,12 +1051,131 @@ final class MacFocusModel {
             appBundleLocked = AppDeleteProtection.isImmutable(at: Bundle.main.bundleURL)
         }
 
+        processIncomingProfilesRequestIfNeeded(now: current, isLocked: configLocked)
+        publishCompanionContextIfNeeded(now: current)
+
         ensureRulvoRunningInBackgroundIfNeeded(now: current)
 
         guard applies else { return }
 
-        enforceApplications(policy: policy, now: current)
-        enforceWebsitesIfNeeded(policy: policy, now: current)
+        enforceApplications(policy: effectivePolicy, now: current)
+        enforceWebsitesIfNeeded(policy: effectivePolicy, now: current)
+    }
+
+    private func syncRulvoContextFromExchange() {
+        let mtime = fileMtime(named: "rulvo-context.json")
+        guard mtime != cachedRulvoContextMtime else { return }
+        cachedRulvoContextMtime = mtime
+        rulvoContext = mtime == nil ? nil : exchange?.rulvoContext()
+    }
+
+    private func syncIncomingPlanResultFromExchange() {
+        let mtime = fileMtime(named: "incoming-plan-result.json")
+        guard mtime != cachedIncomingPlanResultMtime else { return }
+        cachedIncomingPlanResultMtime = mtime
+        lastIncomingPlanResult = mtime == nil ? nil : exchange?.incomingPlanResult()
+    }
+
+    private func processIncomingProfilesRequestIfNeeded(now current: Date, isLocked: Bool) {
+        guard let exchange else { return }
+        let mtime = fileMtime(named: "incoming-profiles.json")
+        guard mtime != nil, mtime != cachedIncomingProfilesMtime else { return }
+        cachedIncomingProfilesMtime = mtime
+        guard let request = exchange.incomingProfilesRequest(),
+              request.requestID != lastProcessedProfilesRequestID else {
+            return
+        }
+        lastProcessedProfilesRequestID = request.requestID
+        exchange.clearIncomingProfilesRequest()
+        cachedIncomingProfilesMtime = nil
+
+        if isLocked {
+            let result = MacRestrictionExchange.IncomingProfilesResult(
+                requestID: request.requestID,
+                processedAt: current,
+                succeeded: false,
+                rejectedDueToLock: true,
+                profileCount: configuration.profiles.count,
+                message: "当前处于严格会话锁定期，拒绝通过外部 Agent/MCP 修改屏蔽预设（请返回格律首页解锁后再修改）。"
+            )
+            lastSelfHeartbeatWriteAt = current
+            try? exchange.publishIncomingProfilesResult(result)
+            return
+        }
+
+        let cleaned = request.profiles.map(sanitizeProfile).filter { !$0.id.isEmpty && !$0.name.isEmpty }
+        if request.replaceAll {
+            configuration.profiles = cleaned
+        } else {
+            for profile in cleaned {
+                if let index = configuration.profiles.firstIndex(where: { $0.id.caseInsensitiveCompare(profile.id) == .orderedSame }) {
+                    configuration.profiles[index] = profile
+                } else {
+                    configuration.profiles.append(profile)
+                }
+            }
+        }
+        if let data = try? JSONEncoder().encode(configuration) {
+            UserDefaults.standard.set(data, forKey: Self.configurationKey)
+        }
+        lastContextPublishAt = nil
+
+        let result = MacRestrictionExchange.IncomingProfilesResult(
+            requestID: request.requestID,
+            processedAt: current,
+            succeeded: true,
+            rejectedDueToLock: false,
+            profileCount: configuration.profiles.count,
+            message: "已同步 \(cleaned.count) 套屏蔽预设，当前共有 \(configuration.profiles.count) 套可用预设。"
+        )
+        lastSelfHeartbeatWriteAt = current
+        try? exchange.publishIncomingProfilesResult(result)
+    }
+
+    private func publishCompanionContextIfNeeded(now current: Date) {
+        guard let exchange, connected else { return }
+        if let last = lastContextPublishAt, current.timeIntervalSince(last) < 12 {
+            return
+        }
+        let appSummaries = installedApps.map { app in
+            MacRestrictionExchange.InstalledAppSummary(
+                id: app.id,
+                name: app.name,
+                categoryID: app.categoryID,
+                categoryTitle: MacApplicationCategory.title(for: app.categoryID)
+            )
+        }
+        let blockSummaries = recentEvents.prefix(20).map { event in
+            MacRestrictionExchange.BlockEventSummary(
+                timestamp: event.timestamp,
+                targetName: event.targetName,
+                detail: event.detail,
+                isWebsite: event.isWebsite
+            )
+        }
+        let snapshot = MacRestrictionExchange.CompanionContextSnapshot(
+            updatedAt: current,
+            version: Self.companionVersion,
+            configurationLocked: configurationLocked,
+            restrictionInEffect: restrictionInEffect,
+            activeWindowLabel: activeWindow?.label,
+            activeProfileID: activeProfile?.id ?? activeWindow?.profileID,
+            activeTaskNote: activeWindow?.taskNote,
+            defaultScope: configuration.scope.rawValue,
+            defaultEnforcementMode: configuration.enforcementMode.rawValue,
+            defaultAlarmPopupMode: configuration.alarmPopupMode.rawValue,
+            defaultBlockedIdentifiers: configuration.blocked.map(\.id),
+            defaultAllowedIdentifiers: configuration.allowed.map(\.id),
+            defaultCategories: Array(configuration.categories).sorted(),
+            defaultWebsiteBlockingEnabled: configuration.websiteBlockingEnabled,
+            defaultBlockedDomains: configuration.blockedDomains,
+            profiles: configuration.profiles,
+            installedApps: appSummaries,
+            recentBlockEvents: blockSummaries
+        )
+        lastContextPublishAt = current
+        lastSelfHeartbeatWriteAt = current
+        try? exchange.publishCompanionContext(snapshot)
     }
 
     private func syncThemeColorsFromExchange() {

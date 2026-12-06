@@ -143,4 +143,40 @@ final class RulvoMacCoreTests: XCTestCase {
         XCTAssertFalse(AppDeleteProtection.isImmutable(at: tempFile))
         XCTAssertNoThrow(try FileManager.default.removeItem(at: tempFile))
     }
+
+    func testPerSlotBlockingProfileAndAgentExchangeRoundTrip() throws {
+        let codingProfile = try XCTUnwrap(MacRestrictionExchange.BlockingProfile.builtInTemplates.first { $0.id == "coding" })
+        let policy = MacApplicationRestrictionPolicy.from(profile: codingProfile)
+        XCTAssertTrue(policy.isConfigured)
+        XCTAssertFalse(policy.blocks("com.apple.dt.xcode", category: nil))
+        XCTAssertTrue(policy.blocks("com.tencent.xinwechat", category: nil))
+        XCTAssertEqual(policy.matchedBlockedDomain(for: "https://www.bilibili.com/video/1"), "bilibili.com")
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let exchange = MacRestrictionExchange(directory: dir)
+
+        let planReq = MacRestrictionExchange.IncomingPlanRequest(
+            planTitle: "AI 定制冲刺",
+            items: [
+                .init(
+                    title: "上午编程",
+                    stage: "class",
+                    startMinutes: 540,
+                    endMinutes: 690,
+                    isBlockingEnabled: true,
+                    startSoundID: "internationalFocusStart",
+                    endSoundID: "internationalBreak",
+                    blockingProfileID: "coding",
+                    taskNote: "完成核心模块与测试"
+                )
+            ]
+        )
+        try exchange.publishIncomingPlanRequest(planReq)
+        XCTAssertEqual(exchange.incomingPlanRequest(), planReq)
+
+        let profReq = MacRestrictionExchange.IncomingProfilesRequest(profiles: [codingProfile])
+        try exchange.publishIncomingProfilesRequest(profReq)
+        XCTAssertEqual(exchange.incomingProfilesRequest(), profReq)
+    }
 }

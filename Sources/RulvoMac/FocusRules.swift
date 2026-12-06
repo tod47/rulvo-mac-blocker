@@ -343,4 +343,38 @@ struct MacApplicationRestrictionPolicy: Codable, Equatable, Sendable {
         guard let host = MacDomainMatcher.host(from: urlOrHost) else { return nil }
         return blockedDomains.first { MacDomainMatcher.matches(host: host, rule: $0) }
     }
+
+    static func from(profile: MacRestrictionExchange.BlockingProfile) -> MacApplicationRestrictionPolicy {
+        let parsedScope = MacRestrictionScope(rawValue: profile.scope) ?? .allApplications
+        let owner = MacRestrictionExchange.serviceBundleIdentifier
+        let original = MacRestrictionExchange.originalBundleIdentifier
+
+        let cleanBlocked = Set(
+            profile.blockedIdentifiers
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { $0 != original && MacFocusRules.canSelect($0, owner: owner) }
+        )
+        let cleanAllowed = Set(
+            profile.allowedIdentifiers
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { $0 != original && MacFocusRules.canSelect($0, owner: owner) }
+        )
+        let validCategoryIDs = Set(MacApplicationCategory.available.map(\.id))
+        let cleanCategories = Set(
+            profile.categories
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { validCategoryIDs.contains($0) }
+        )
+        let cleanDomains = Set(profile.blockedDomains.compactMap { MacDomainMatcher.normalize($0) })
+
+        return MacApplicationRestrictionPolicy(
+            scope: parsedScope,
+            blockedIdentifiers: cleanBlocked,
+            allowedIdentifiers: cleanAllowed,
+            categories: cleanCategories,
+            blockSystemBypassTools: profile.blockSystemBypassTools,
+            websiteBlockingEnabled: profile.websiteBlockingEnabled,
+            blockedDomains: cleanDomains
+        )
+    }
 }
